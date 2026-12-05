@@ -1,0 +1,52 @@
+version: 1
+rules:
+  - id: windows_user_temp
+    name: "Windows User Temporary Files"
+    category: "os_junk"
+    risk: "safe"
+    description: "Temporary files created by applications in the current user's Temp directory."
+    paths:
+      - "%TEMP%/*"
+    min_age_days: 3
+
+  - id: npm_cache
+    name: "npm Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached Node.js packages downloaded by npm."
+    paths:
+      - "%LOCALAPPDATA%/npm-cache"
+      - "%APPDATA%/npm-cache"
+
+  - id: pip_cache
+    name: "Python pip Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached Python wheels and HTTP downloads."
+    paths:
+      - "%LOCALAPPDATA%/pip/Cache"
+
+  - id: stale_node_modules
+    name: "Stale node_modules Directories"
+    category: "dev_bloat"
+    risk: "review"
+    description: "node_modules folders not modified in over 30 days. Can be restored with npm/pnpm install."
+    match_dir_name: "node_modules"
+    min_age_days: 30
+
+  - id: stale_rust_target
+    name: "Stale Rust target/ Directories"
+    category: "dev_bloat"
+    risk: "review"
+    description: "Compiled Cargo build artifacts not modified in over 30 days."
+    match_dir_name: "target"
+    require_sibling_file: "Cargo.toml"
+    min_age_days: 30
+
+  - id: huggingface_cache
+    name: "Hugging Face Hub Cache"
+    category: "ml_cache"
+    risk: "caution"
+    description: "Downloaded model weights and datasets. Re-downloading may take significant bandwidth."
+    paths:
+      - "%USERPROFILE%/.cache/huggingface/hub"
