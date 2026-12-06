@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowUp,
   ArrowUpDown,
   ChevronRight,
+  ExternalLink,
   File,
   Folder,
   FolderOpen,
@@ -15,6 +16,7 @@ import type {
   FolderEntry,
   FolderListing,
   LargestFileEntry,
+  ScanAnalytics,
   ScanProgress,
   ScanSummary,
   StagedItem,
@@ -25,8 +27,10 @@ import {
   formatNumber,
   formatUnixSeconds,
 } from "../lib/format";
+import { getScanAnalytics, revealInExplorer } from "../lib/tauri";
+import { TreemapChart } from "./TreemapChart";
 
-type ExplorerSubTab = "folders" | "largest";
+type ExplorerSubTab = "folders" | "largest" | "analytics";
 type SortField = "size" | "name" | "files";
 
 interface StorageExplorerProps {
@@ -65,6 +69,18 @@ export function StorageExplorer({
   const [sortField, setSortField] = useState<SortField>("size");
   const [sortDesc, setSortDesc] = useState<boolean>(true);
   const [filterText, setFilterText] = useState<string>("");
+  const [analytics, setAnalytics] = useState<ScanAnalytics | null>(null);
+
+  useEffect(() => {
+    if (!scanSummary || subTab !== "analytics") return;
+    let active = true;
+    void getScanAnalytics(currentListing?.current_path).then((res) => {
+      if (active) setAnalytics(res);
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [scanSummary, subTab, currentListing?.current_path]);
 
   const activeDriveValue = useMemo(() => {
     if (scanSummary?.root_path) return scanSummary.root_path;
@@ -311,9 +327,20 @@ export function StorageExplorer({
               >
                 Top 100 Largest Files ({scanSummary.largest_files.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setSubTab("analytics")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  subTab === "analytics"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Visual Map &amp; Analytics
+              </button>
             </div>
 
-            {subTab === "folders" && currentListing && (
+            {subTab !== "largest" && currentListing && (
               <div className="flex items-center gap-1.5 overflow-x-auto text-xs">
                 {currentListing.parent_path && (
                   <button
@@ -469,10 +496,20 @@ export function StorageExplorer({
                             {formatUnixSeconds(entry.modified_at)}
                           </td>
                           <td className="px-3 py-2">
-                            {renderSafetyBadge(
-                              entry.is_protected,
-                              entry.protection_reason
-                            )}
+                            <div className="flex items-center justify-between gap-1.5">
+                              {renderSafetyBadge(
+                                entry.is_protected,
+                                entry.protection_reason
+                              )}
+                              <button
+                                type="button"
+                                title="Reveal in File Explorer"
+                                onClick={() => void revealInExplorer(entry.path)}
+                                className="rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -481,7 +518,7 @@ export function StorageExplorer({
                 </tbody>
               </table>
             </div>
-          ) : (
+          ) : subTab === "largest" ? (
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-sm">
                 <thead>
@@ -537,16 +574,107 @@ export function StorageExplorer({
                           {formatUnixSeconds(file.modified_at)}
                         </td>
                         <td className="px-3 py-2">
-                          {renderSafetyBadge(
-                            file.is_protected,
-                            file.protection_reason
-                          )}
+                          <div className="flex items-center justify-between gap-1.5">
+                            {renderSafetyBadge(
+                              file.is_protected,
+                              file.protection_reason
+                            )}
+                            <button
+                              type="button"
+                              title="Reveal in File Explorer"
+                              onClick={() => void revealInExplorer(file.path)}
+                              className="rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+            </div>
+          ) : (
+            <div className="space-y-6 p-4">
+              {analytics ? (
+                <>
+                  <TreemapChart
+                    nodes={analytics.treemap}
+                    onDrillDown={(p) => onNavigateFolder(p)}
+                  />
+
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+                      <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        Top File Extensions
+                      </h4>
+                      <div className="space-y-2.5">
+                        {analytics.extensions.slice(0, 10).map((ext) => (
+                          <div key={ext.extension} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-mono text-zinc-200">
+                                {ext.extension}{" "}
+                                <span className="text-zinc-500">
+                                  ({formatNumber(ext.file_count)})
+                                </span>
+                              </span>
+                              <span className="font-mono text-zinc-300 tabular-nums">
+                                {formatBytes(ext.total_bytes)} (
+                                {ext.percent.toFixed(1)}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                              <div
+                                className="h-full rounded-full bg-emerald-500"
+                                style={{
+                                  width: `${Math.min(100, ext.percent)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+                      <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        File Age Distribution
+                      </h4>
+                      <div className="space-y-2.5">
+                        {analytics.age_buckets.map((bucket) => (
+                          <div key={bucket.label} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-zinc-200">
+                                {bucket.label}{" "}
+                                <span className="text-zinc-500">
+                                  ({formatNumber(bucket.file_count)})
+                                </span>
+                              </span>
+                              <span className="font-mono text-zinc-300 tabular-nums">
+                                {formatBytes(bucket.total_bytes)} (
+                                {bucket.percent.toFixed(1)}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                              <div
+                                className="h-full rounded-full bg-sky-500"
+                                style={{
+                                  width: `${Math.min(100, bucket.percent)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="py-10 text-center text-xs text-zinc-400">
+                  Computing storage analytics…
+                </div>
+              )}
             </div>
           )}
         </div>

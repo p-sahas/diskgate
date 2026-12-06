@@ -6,11 +6,22 @@ import type {
   AuditLogEntry,
   CleanupPlan,
   CleanupReport,
+  CleanupRulesFile,
   DriveInfo,
+  DuplicateProgress,
+  DuplicateScanResult,
   FolderListing,
+  InstalledApp,
+  LeftoverCandidate,
+  MemoryActionReport,
+  MemorySnapshot,
   PathSafetyStatus,
+  ScanAnalytics,
   ScanProgress,
   ScanSummary,
+  SmartScanResult,
+  StandbyClearResult,
+  UninstallLaunchResult,
 } from "../types/diskgate";
 
 export function extractErrorMessage(err: unknown): string {
@@ -57,6 +68,112 @@ export async function getAuditLogPath(): Promise<string> {
   return invoke<string>("get_audit_log_path");
 }
 
+// Phase 2
+export async function getCleanupRules(): Promise<CleanupRulesFile> {
+  return invoke<CleanupRulesFile>("get_cleanup_rules");
+}
+
+export async function scanSmartCleanup(
+  searchRoots?: string[]
+): Promise<SmartScanResult> {
+  return invoke<SmartScanResult>("scan_smart_cleanup", {
+    searchRoots: searchRoots && searchRoots.length > 0 ? searchRoots : null,
+  });
+}
+
+// Phase 3
+export async function listInstalledApps(): Promise<InstalledApp[]> {
+  return invoke<InstalledApp[]>("list_installed_apps");
+}
+
+export async function launchAppUninstaller(
+  appName: string,
+  uninstallString: string,
+  confirmedByUser: boolean
+): Promise<UninstallLaunchResult> {
+  return invoke<UninstallLaunchResult>("launch_app_uninstaller", {
+    appName,
+    uninstallString,
+    confirmedByUser,
+  });
+}
+
+export async function scanAppLeftovers(
+  appName: string,
+  publisher: string | null,
+  installLocation: string | null
+): Promise<LeftoverCandidate[]> {
+  return invoke<LeftoverCandidate[]>("scan_app_leftovers", {
+    appName,
+    publisher,
+    installLocation,
+  });
+}
+
+// Phase 4
+export async function getMemorySnapshot(): Promise<MemorySnapshot> {
+  return invoke<MemorySnapshot>("get_memory_snapshot");
+}
+
+export async function trimWorkingSets(
+  pids: number[],
+  confirmedByUser: boolean
+): Promise<MemoryActionReport> {
+  return invoke<MemoryActionReport>("trim_working_sets", {
+    pids,
+    confirmedByUser,
+  });
+}
+
+export async function terminateProcesses(
+  pids: number[],
+  confirmedByUser: boolean
+): Promise<MemoryActionReport> {
+  return invoke<MemoryActionReport>("terminate_processes", {
+    pids,
+    confirmedByUser,
+  });
+}
+
+export async function clearStandbyList(
+  confirmedByUser: boolean
+): Promise<StandbyClearResult> {
+  return invoke<StandbyClearResult>("clear_standby_list", {
+    confirmedByUser,
+  });
+}
+
+// Phase 5
+export async function getScanAnalytics(path?: string): Promise<ScanAnalytics> {
+  return invoke<ScanAnalytics>("get_scan_analytics", { path: path ?? null });
+}
+
+export async function findDuplicates(
+  path: string,
+  minSizeBytes: number
+): Promise<DuplicateScanResult> {
+  return invoke<DuplicateScanResult>("find_duplicates", {
+    path,
+    minSizeBytes,
+  });
+}
+
+export async function cancelDuplicateScan(): Promise<void> {
+  return invoke<void>("cancel_duplicate_scan");
+}
+
+export async function revealInExplorer(path: string): Promise<void> {
+  return invoke<void>("reveal_in_explorer", { path });
+}
+
+export async function listenDuplicateProgress(
+  handler: (progress: DuplicateProgress) => void
+): Promise<UnlistenFn> {
+  return listen<DuplicateProgress>("duplicate:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
 export async function listenScanProgress(
   handler: (progress: ScanProgress) => void
 ): Promise<UnlistenFn> {
@@ -65,11 +182,13 @@ export async function listenScanProgress(
   });
 }
 
-export async function pickFolderDialog(): Promise<string | null> {
+export async function pickFolderDialog(
+  title = "Select Folder to Scan (Read-Only)"
+): Promise<string | null> {
   const selected = await open({
     directory: true,
     multiple: false,
-    title: "Select Folder to Scan (Read-Only)",
+    title,
   });
   if (typeof selected === "string") {
     return selected;

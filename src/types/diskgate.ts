@@ -1,4 +1,12 @@
-export type NavTab = "overview" | "explorer" | "queue" | "audit";
+export type NavTab =
+  | "overview"
+  | "explorer"
+  | "cleanup"
+  | "duplicates"
+  | "apps"
+  | "memory"
+  | "queue"
+  | "audit";
 
 export interface DriveInfo {
   name: string;
@@ -128,4 +136,209 @@ export interface AuditLogEntry {
 export interface AppErrorPayload {
   code: string;
   message: string;
+}
+
+// --- Phase 2: Declarative Smart Cleanup ---
+
+export interface CleanupRule {
+  id: string;
+  name: string;
+  category: string;
+  risk: string;
+  description: string;
+  paths: string[];
+  match_dir_name: string | null;
+  require_sibling_file: string | null;
+  min_age_days: number | null;
+}
+
+export interface CleanupRulesFile {
+  version: number;
+  rules: CleanupRule[];
+}
+
+export interface CleanupCandidate {
+  rule_id: string;
+  rule_name: string;
+  category: string;
+  risk: string;
+  description: string;
+  path: string;
+  size_bytes: number;
+  file_count: number;
+  is_dir: boolean;
+  age_days: number | null;
+  is_protected: boolean;
+  protection_reason: string | null;
+}
+
+export interface SmartScanResult {
+  rules_evaluated: number;
+  search_roots: string[];
+  total_reclaimable_bytes: number;
+  candidates: CleanupCandidate[];
+}
+
+// --- Phase 3: Supervised App Manager ---
+
+export interface InstalledApp {
+  id: string;
+  name: string;
+  publisher: string | null;
+  version: string | null;
+  install_date: string | null;
+  estimated_size_bytes: number;
+  install_location: string | null;
+  uninstall_string: string | null;
+  source: string;
+  can_uninstall_interactively: boolean;
+  last_used_heuristic: string | null;
+}
+
+export interface UninstallLaunchResult {
+  app_name: string;
+  launched_command: string;
+  pid: number | null;
+  message: string;
+}
+
+export interface LeftoverCandidate {
+  path: string;
+  name: string;
+  size_bytes: number;
+  file_count: number;
+  matched_reason: string;
+  is_protected: boolean;
+  protection_reason: string | null;
+}
+
+// --- Phase 4: Supervised Memory (RAM) Manager ---
+
+export interface ProcessItem {
+  pid: number;
+  name: string;
+  exe_path: string | null;
+  memory_bytes: number;
+  virtual_memory_bytes: number;
+  cpu_percent: number;
+  is_protected: boolean;
+  protection_reason: string | null;
+}
+
+export interface ProcessGroup {
+  name: string;
+  process_count: number;
+  total_memory_bytes: number;
+  total_virtual_bytes: number;
+  pids: number[];
+  is_protected: boolean;
+  protection_reason: string | null;
+  processes: ProcessItem[];
+}
+
+export interface MemorySnapshot {
+  total_ram_bytes: number;
+  used_ram_bytes: number;
+  available_ram_bytes: number;
+  ram_usage_percent: number;
+  total_swap_bytes: number;
+  used_swap_bytes: number;
+  swap_usage_percent: number;
+  is_elevated: boolean;
+  process_count: number;
+  groups: ProcessGroup[];
+}
+
+export interface MemoryItemOutcome {
+  pid: number;
+  name: string;
+  status: string;
+  before_bytes: number;
+  after_bytes: number;
+  reclaimed_bytes: number;
+  error: string | null;
+}
+
+export interface MemoryActionReport {
+  action: string;
+  total_requested: number;
+  succeeded: number;
+  blocked: number;
+  failed: number;
+  total_reclaimed_bytes: number;
+  outcomes: MemoryItemOutcome[];
+}
+
+export interface StandbyClearResult {
+  cleared: boolean;
+  before_available_bytes: number;
+  after_available_bytes: number;
+  message: String;
+}
+
+// --- Phase 5: Analytics & Duplicate Finder ---
+
+export interface ExtensionStat {
+  extension: string;
+  total_bytes: number;
+  file_count: number;
+  percent: number;
+}
+
+export interface AgeBucketStat {
+  label: string;
+  total_bytes: number;
+  file_count: number;
+  percent: number;
+}
+
+export interface TreemapNode {
+  name: string;
+  path: string;
+  size: number;
+  is_dir: boolean;
+  percent: number;
+}
+
+export interface ScanAnalytics {
+  root_path: string;
+  current_path: string;
+  total_bytes: number;
+  extensions: ExtensionStat[];
+  age_buckets: AgeBucketStat[];
+  treemap: TreemapNode[];
+}
+
+export interface DuplicateFileEntry {
+  path: string;
+  name: string;
+  modified_at: number | null;
+  is_protected: boolean;
+  protection_reason: string | null;
+}
+
+export interface DuplicateGroup {
+  hash: string;
+  file_size: number;
+  wasted_bytes: number;
+  files: DuplicateFileEntry[];
+}
+
+export interface DuplicateScanResult {
+  root_path: string;
+  min_size_bytes: number;
+  files_examined: number;
+  bytes_hashed: number;
+  total_wasted_bytes: number;
+  duration_ms: number;
+  groups: DuplicateGroup[];
+}
+
+export interface DuplicateProgress {
+  stage: string;
+  files_examined: number;
+  candidates_hashed: number;
+  total_candidates: number;
+  bytes_hashed: number;
+  elapsed_ms: number;
 }

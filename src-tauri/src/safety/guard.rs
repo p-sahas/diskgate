@@ -59,10 +59,7 @@ pub fn normalize_windows_path(raw: &str) -> String {
 
     for (idx, ch) in stripped.chars().enumerate() {
         if ch == '\\' {
-            if is_unc && idx < 2 {
-                collapsed.push(ch);
-                prev_sep = true;
-            } else if !prev_sep {
+            if (is_unc && idx < 2) || !prev_sep {
                 collapsed.push(ch);
                 prev_sep = true;
             }
@@ -418,13 +415,14 @@ pub fn validate_path_for_deletion(
 
     let is_dir = meta.is_dir();
 
-    if is_dir && !opts.allow_git_override {
-        if directory_contains_git(&canonical_path)? {
-            return Err(AppError::SafetyViolation {
-                path: raw_str,
-                reason: "Directory contains a .git repository. Deletion is blocked unless explicitly overridden.".to_string(),
-            });
-        }
+    if is_dir
+        && !opts.allow_git_override
+        && directory_contains_git(&canonical_path)?
+    {
+        return Err(AppError::SafetyViolation {
+            path: raw_str,
+            reason: "Directory contains a .git repository. Deletion is blocked unless explicitly overridden.".to_string(),
+        });
     }
 
     // Windows Shell IFileOperation (used by `trash::delete`) prefers non-verbatim paths under MAX_PATH.
@@ -497,6 +495,104 @@ pub fn preview_path_status(path: &Path) -> PathSafetyStatus {
         is_git_repo: false,
         reason: None,
     }
+}
+
+/// Hardcoded critical Windows & self-protection process denylist (lowercase).
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "system",
+    "registry",
+    "memory compression",
+    "secure system",
+    "idle",
+    "system idle process",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsaiso.exe",
+    "winlogon.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "fontdrvhost.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "runtimebroker.exe",
+    "ctfmon.exe",
+    "audiodg.exe",
+    "spoolsv.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "securityhealthservice.exe",
+    "searchindexer.exe",
+    "wudfhost.exe",
+    "dashost.exe",
+    "dllhost.exe",
+    "conhost.exe",
+    "diskgate.exe",
+];
+
+/// Checks whether a process PID/name is protected from supervised memory actions or termination.
+pub fn is_process_protected(pid: u32, process_name: &str) -> (bool, Option<String>) {
+    if pid == 0 || pid == 4 {
+        return (
+            true,
+            Some(format!("Kernel/system PID {} is strictly protected", pid)),
+        );
+    }
+
+    if pid == std::process::id() {
+        return (
+            true,
+            Some("DiskGate's own process is strictly protected".to_string()),
+        );
+    }
+
+    let lower = process_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return (true, Some("Unnamed system process is protected".to_string()));
+    }
+
+    let with_exe = if lower.ends_with(".exe") {
+        lower.clone()
+    } else {
+        format!("{}.exe", lower)
+    };
+    let without_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
+
+    for &protected in PROTECTED_PROCESS_NAMES {
+        let prot_no_exe = protected.strip_suffix(".exe").unwrap_or(protected);
+        if lower == protected || with_exe == protected || without_exe == prot_no_exe {
+            return (
+                true,
+                Some(format!(
+                    "Critical Windows/application process '{}' is protected by Safety Gate",
+                    process_name
+                )),
+            );
+        }
+    }
+
+    (false, None)
+}
+
+/// Validates a process target before any supervised memory trim or termination executes.
+pub fn validate_process_action(
+    pid: u32,
+    process_name: &str,
+    action: &str,
+) -> Result<(), AppError> {
+    let (protected, reason) = is_process_protected(pid, process_name);
+    if protected {
+        return Err(AppError::SafetyViolation {
+            path: format!("pid:{} ({})", pid, process_name),
+            reason: reason.unwrap_or_else(|| {
+                format!("Process '{}' is protected against '{}'", process_name, action)
+            }),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -573,15 +669,13 @@ mod tests {
             dirs::data_dir(),
         ];
 
-        for maybe_dir in candidates {
-            if let Some(dir) = maybe_dir {
-                let norm = normalize_windows_path(&dir.to_string_lossy());
-                assert!(
-                    check_denylist_normalized(&norm).is_err(),
-                    "Expected user root '{}' to be blocked",
-                    dir.display()
-                );
-            }
+        for dir in candidates.into_iter().flatten() {
+            let norm = normalize_windows_path(&dir.to_string_lossy());
+            assert!(
+                check_denylist_normalized(&norm).is_err(),
+                "Expected user root '{}' to be blocked",
+                dir.display()
+            );
         }
     }
 
@@ -683,5 +777,35 @@ mod tests {
         }
 
         let _ = fs::remove_dir(&junction_path);
+    }
+
+    #[test]
+    fn rejects_protected_system_and_self_processes() {
+        assert!(validate_process_action(0, "System Idle Process", "terminate").is_err());
+        assert!(validate_process_action(4, "System", "terminate").is_err());
+        assert!(
+            validate_process_action(std::process::id(), "diskgate.exe", "trim").is_err(),
+            "Self PID must be protected"
+        );
+
+        for proc_name in [
+            "lsass.exe",
+            "LSASS.EXE",
+            "svchost.exe",
+            "svchost",
+            "explorer.exe",
+            "winlogon.exe",
+            "dwm.exe",
+            "DiskGate.exe",
+        ] {
+            let res = validate_process_action(99999, proc_name, "terminate");
+            assert!(
+                matches!(res, Err(AppError::SafetyViolation { .. })),
+                "Expected critical process '{}' to be rejected",
+                proc_name
+            );
+        }
+
+        assert!(validate_process_action(12345, "notepad.exe", "trim").is_ok());
     }
 }

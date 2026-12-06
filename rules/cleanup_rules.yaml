@@ -50,3 +50,96 @@ rules:
     description: "Downloaded model weights and datasets. Re-downloading may take significant bandwidth."
     paths:
       - "%USERPROFILE%/.cache/huggingface/hub"
+
+  - id: pnpm_store
+    name: "pnpm Content-Addressable Store"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Global pnpm package store. Packages are re-fetched on next pnpm install."
+    paths:
+      - "%LOCALAPPDATA%/pnpm/store"
+      - "%USERPROFILE%/.pnpm-store"
+
+  - id: yarn_cache
+    name: "Yarn Package Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached Yarn tarballs and metadata."
+    paths:
+      - "%LOCALAPPDATA%/Yarn/Cache"
+
+  - id: uv_cache
+    name: "uv Python Package Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached wheels and source distributions managed by uv."
+    paths:
+      - "%LOCALAPPDATA%/uv/cache"
+
+  - id: nuget_http_cache
+    name: "NuGet v3 HTTP Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached .NET NuGet package downloads."
+    paths:
+      - "%LOCALAPPDATA%/NuGet/v3-cache"
+
+  - id: gradle_cache
+    name: "Gradle Build Caches"
+    category: "dev_cache"
+    risk: "review"
+    description: "Gradle dependency and build caches older than 14 days."
+    paths:
+      - "%USERPROFILE%/.gradle/caches"
+    min_age_days: 14
+
+  - id: maven_repo_cache
+    name: "Maven Local Repository"
+    category: "dev_cache"
+    risk: "review"
+    description: "Cached Maven artifacts older than 30 days."
+    paths:
+      - "%USERPROFILE%/.m2/repository"
+    min_age_days: 30
+
+  - id: stale_python_venv
+    name: "Stale Python .venv Directories"
+    category: "dev_bloat"
+    risk: "review"
+    description: "Python virtual environments not modified in over 30 days."
+    match_dir_name: ".venv"
+    min_age_days: 30
+
+  - id: stale_pycache
+    name: "Stale Python __pycache__ Folders"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Compiled Python bytecode caches not modified in over 7 days."
+    match_dir_name: "__pycache__"
+    min_age_days: 7
+
+  - id: chrome_cache
+    name: "Google Chrome Disk Cache"
+    category: "browser_cache"
+    risk: "safe"
+    description: "Temporary cached web assets and compiled JS code cache for Google Chrome."
+    paths:
+      - "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Cache/Cache_Data"
+      - "%LOCALAPPDATA%/Google/Chrome/User Data/Default/Code Cache"
+
+  - id: edge_cache
+    name: "Microsoft Edge Disk Cache"
+    category: "browser_cache"
+    risk: "safe"
+    description: "Temporary cached web assets and compiled JS code cache for Microsoft Edge."
+    paths:
+      - "%LOCALAPPDATA%/Microsoft/Edge/User Data/Default/Cache/Cache_Data"
+      - "%LOCALAPPDATA%/Microsoft/Edge/User Data/Default/Code Cache"
+
+  - id: pytorch_hub_cache
+    name: "PyTorch Hub Cache"
+    category: "ml_cache"
+    risk: "caution"
+    description: "Downloaded PyTorch model checkpoints. Re-downloading may take significant bandwidth."
+    paths:
+      - "%USERPROFILE%/.cache/torch/hub"

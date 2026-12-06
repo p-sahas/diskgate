@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  ExternalLink,
   File,
   Folder,
   Recycle,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import type { CleanupReport, StagedItem } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
+import { revealInExplorer } from "../lib/tauri";
 
 interface ReviewQueueProps {
   items: StagedItem[];
@@ -166,15 +168,25 @@ export function ReviewQueue({
                     className="transition-colors hover:bg-zinc-800/40"
                   >
                     <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-2">
-                        {item.is_dir ? (
-                          <Folder className="h-4 w-4 shrink-0 text-amber-400" />
-                        ) : (
-                          <File className="h-4 w-4 shrink-0 text-zinc-500" />
-                        )}
-                        <span className="font-mono text-xs text-zinc-100 break-all">
-                          {item.path}
-                        </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          {item.is_dir ? (
+                            <Folder className="h-4 w-4 shrink-0 text-amber-400" />
+                          ) : (
+                            <File className="h-4 w-4 shrink-0 text-zinc-500" />
+                          )}
+                          <span className="font-mono text-xs text-zinc-100 break-all">
+                            {item.path}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          title="Reveal in File Explorer"
+                          onClick={() => void revealInExplorer(item.path)}
+                          className="shrink-0 rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </td>
                     <td className="px-3 py-2.5 text-xs text-zinc-400">

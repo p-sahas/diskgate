@@ -1,8 +1,13 @@
+pub mod analyzer;
+pub mod app_manager;
+pub mod cleaner;
 pub mod commands;
 pub mod error;
+pub mod memory;
 pub mod safety;
 pub mod scanner;
 
+use analyzer::DuplicateScannerState;
 use scanner::ScannerState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -10,6 +15,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ScannerState::default())
+        .manage(DuplicateScannerState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_drives,
             commands::start_scan,
@@ -19,6 +25,19 @@ pub fn run() {
             commands::execute_cleanup_plan,
             commands::get_audit_log,
             commands::get_audit_log_path,
+            commands::get_cleanup_rules,
+            commands::scan_smart_cleanup,
+            commands::list_installed_apps,
+            commands::launch_app_uninstaller,
+            commands::scan_app_leftovers,
+            commands::get_memory_snapshot,
+            commands::trim_working_sets,
+            commands::terminate_processes,
+            commands::clear_standby_list,
+            commands::get_scan_analytics,
+            commands::find_duplicates,
+            commands::cancel_duplicate_scan,
+            commands::reveal_in_explorer,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {

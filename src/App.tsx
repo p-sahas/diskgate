@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Recycle } from "lucide-react";
+import { AppManager } from "./components/AppManager";
 import { AuditLog } from "./components/AuditLog";
 import { ConfirmationModal } from "./components/ConfirmationModal";
 import { DriveOverview } from "./components/DriveOverview";
+import { DuplicateFinder } from "./components/DuplicateFinder";
+import { MemoryManager } from "./components/MemoryManager";
 import { ReviewQueue } from "./components/ReviewQueue";
 import { Sidebar } from "./components/Sidebar";
+import { SmartCleanup } from "./components/SmartCleanup";
 import { StorageExplorer } from "./components/StorageExplorer";
 import { formatBytes } from "./lib/format";
 import {
@@ -170,6 +174,14 @@ export function App() {
     });
   }, []);
 
+  const handleStageMany = useCallback((items: StagedItem[]) => {
+    setStagedItems((prev) => {
+      const seen = new Set(prev.map((i) => i.path));
+      const additions = items.filter((i) => !seen.has(i.path));
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, []);
+
   const handleRemoveStaged = useCallback((path: string) => {
     setStagedItems((prev) => prev.filter((i) => i.path !== path));
   }, []);
@@ -198,7 +210,6 @@ export function App() {
       await Promise.all([loadAudit(), loadDrives()]);
 
       if (scanSummary?.root_path) {
-        // Refresh scan view silently if user still has a scan loaded and wants updated state
         try {
           const updated = await startScan(scanSummary.root_path);
           setScanSummary(updated);
@@ -253,6 +264,35 @@ export function App() {
               onNavigateFolder={(path) => void handleNavigateFolder(path)}
               onToggleStage={handleToggleStage}
             />
+          )}
+
+          {activeTab === "cleanup" && (
+            <SmartCleanup
+              stagedPaths={stagedPaths}
+              onToggleStage={handleToggleStage}
+              onStageMany={handleStageMany}
+            />
+          )}
+
+          {activeTab === "duplicates" && (
+            <DuplicateFinder
+              drives={drives}
+              stagedPaths={stagedPaths}
+              onToggleStage={handleToggleStage}
+              onStageMany={handleStageMany}
+            />
+          )}
+
+          {activeTab === "apps" && (
+            <AppManager
+              stagedPaths={stagedPaths}
+              onToggleStage={handleToggleStage}
+              onRefreshAudit={() => void loadAudit()}
+            />
+          )}
+
+          {activeTab === "memory" && (
+            <MemoryManager onRefreshAudit={() => void loadAudit()} />
           )}
 
           {activeTab === "queue" && (

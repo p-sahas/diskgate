@@ -1,4 +1,21 @@
+use crate::analyzer::{
+    analyze_scan_index, find_duplicates_with_progress, DuplicateScanResult, DuplicateScannerState,
+    ScanAnalytics,
+};
+use crate::app_manager::{
+    launch_app_uninstaller as run_launch_uninstaller, list_installed_apps as fetch_installed_apps,
+    scan_app_leftovers as find_app_leftovers, InstalledApp, LeftoverCandidate,
+    UninstallLaunchResult,
+};
+use crate::cleaner::{
+    load_cleanup_rules, scan_smart_cleanup as run_smart_cleanup, CleanupRulesFile, SmartScanResult,
+};
 use crate::error::AppError;
+use crate::memory::{
+    clear_standby_list as run_clear_standby_list, get_memory_snapshot as collect_memory_snapshot,
+    terminate_processes as run_terminate_processes, trim_working_sets as run_trim_working_sets,
+    MemoryActionReport, MemorySnapshot, StandbyClearResult,
+};
 use crate::safety::executor::{
     default_audit_log_path, execute_cleanup_plan as run_cleanup_plan, read_audit_log,
     AuditLogEntry, CleanupPlan, CleanupReport,
@@ -117,4 +134,176 @@ pub fn get_audit_log(limit: Option<usize>) -> Result<Vec<AuditLogEntry>, AppErro
 pub fn get_audit_log_path() -> Result<String, AppError> {
     let audit_path = default_audit_log_path()?;
     Ok(audit_path.to_string_lossy().to_string())
+}
+
+// --- Phase 2: Declarative Smart Cleanup ---
+
+#[tauri::command]
+pub fn get_cleanup_rules() -> Result<CleanupRulesFile, AppError> {
+    load_cleanup_rules()
+}
+
+#[tauri::command]
+pub async fn scan_smart_cleanup(
+    search_roots: Option<Vec<String>>,
+) -> Result<SmartScanResult, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_smart_cleanup(search_roots))
+        .await
+        .map_err(|e| AppError::Internal(format!("Smart cleanup scan failed: {}", e)))?
+}
+
+// --- Phase 3: Supervised App Manager & Leftover Scanner ---
+
+#[tauri::command]
+pub async fn list_installed_apps() -> Result<Vec<InstalledApp>, AppError> {
+    tauri::async_runtime::spawn_blocking(fetch_installed_apps)
+        .await
+        .map_err(|e| AppError::Internal(format!("App enumeration failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn launch_app_uninstaller(
+    app_name: String,
+    uninstall_string: String,
+    confirmed_by_user: bool,
+) -> Result<UninstallLaunchResult, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_launch_uninstaller(&app_name, &uninstall_string, confirmed_by_user, &audit_path)
+}
+
+#[tauri::command]
+pub async fn scan_app_leftovers(
+    app_name: String,
+    publisher: Option<String>,
+    install_location: Option<String>,
+) -> Result<Vec<LeftoverCandidate>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        find_app_leftovers(
+            &app_name,
+            publisher.as_deref(),
+            install_location.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Leftover scan failed: {}", e)))?
+}
+
+// --- Phase 4: Supervised Memory (RAM) Manager ---
+
+#[tauri::command]
+pub async fn get_memory_snapshot() -> Result<MemorySnapshot, AppError> {
+    tauri::async_runtime::spawn_blocking(collect_memory_snapshot)
+        .await
+        .map_err(|e| AppError::Internal(format!("Memory snapshot failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn trim_working_sets(
+    pids: Vec<u32>,
+    confirmed_by_user: bool,
+) -> Result<MemoryActionReport, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_trim_working_sets(pids, confirmed_by_user, &audit_path)
+}
+
+#[tauri::command]
+pub fn terminate_processes(
+    pids: Vec<u32>,
+    confirmed_by_user: bool,
+) -> Result<MemoryActionReport, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_terminate_processes(pids, confirmed_by_user, &audit_path)
+}
+
+#[tauri::command]
+pub fn clear_standby_list(confirmed_by_user: bool) -> Result<StandbyClearResult, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_clear_standby_list(confirmed_by_user, &audit_path)
+}
+
+// --- Phase 5: Analytics & Two-Pass blake3 Duplicate Finder ---
+
+#[tauri::command]
+pub fn get_scan_analytics(
+    state: tauri::State<'_, ScannerState>,
+    path: Option<String>,
+) -> Result<ScanAnalytics, AppError> {
+    let guard = state
+        .last_index
+        .read()
+        .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+
+    let index = guard
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("No scan results available. Run a scan first.".to_string()))?;
+
+    analyze_scan_index(index, path.as_deref())
+}
+
+#[tauri::command]
+pub async fn find_duplicates(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DuplicateScannerState>,
+    path: String,
+    min_size_bytes: u64,
+) -> Result<DuplicateScanResult, AppError> {
+    if path.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "Duplicate scan path cannot be empty".to_string(),
+        ));
+    }
+
+    if state
+        .is_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::ScanInProgress);
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_scanning),
+    };
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let target = PathBuf::from(&path);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        find_duplicates_with_progress(&target, min_size_bytes, &cancel_flag, |progress| {
+            let _ = app.emit("duplicate:progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Duplicate scan task failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn cancel_duplicate_scan(
+    state: tauri::State<'_, DuplicateScannerState>,
+) -> Result<(), AppError> {
+    state.cancel_flag.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), AppError> {
+    let clean = crate::safety::guard::strip_verbatim_prefix(path.trim());
+    if clean.is_empty() {
+        return Err(AppError::InvalidInput("Path cannot be empty".to_string()));
+    }
+    let target = std::path::Path::new(&clean);
+    if !target.exists() {
+        return Err(AppError::NotFound(clean));
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", clean))
+            .spawn()
+            .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+    }
+
+    Ok(())
 }

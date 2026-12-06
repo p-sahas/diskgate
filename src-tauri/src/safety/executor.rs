@@ -285,6 +285,33 @@ pub fn read_audit_log(
     Ok(entries)
 }
 
+/// Appends a single supervised action outcome (e.g. uninstaller launch or memory action) to the JSONL audit log.
+pub fn record_audit_event(
+    audit_log_path: &Path,
+    action: &str,
+    target: &str,
+    size_bytes: u64,
+    status: &str,
+    error: Option<String>,
+    source: &str,
+) -> Result<(), AppError> {
+    let seq = PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = Utc::now();
+    let plan_id = format!("evt-{}-{}", now.timestamp_millis(), seq);
+    let entry = AuditLogEntry {
+        id: format!("{}-0", plan_id),
+        timestamp: now.to_rfc3339(),
+        plan_id,
+        action: action.to_string(),
+        path: target.to_string(),
+        size_bytes,
+        status: status.to_string(),
+        error,
+        source: source.to_string(),
+    };
+    append_audit_entry(audit_log_path, &entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

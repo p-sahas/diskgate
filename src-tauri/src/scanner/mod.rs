@@ -217,7 +217,8 @@ where
     let mut dirs_scanned: u64 = 1;
     let mut bytes_scanned: u64 = 0;
     let mut skipped_entries: u64 = 0;
-    let mut top_files_heap: BinaryHeap<Reverse<(u64, String, String, Option<i64>)>> =
+    type HeapFileEntry = (u64, String, String, Option<i64>);
+    let mut top_files_heap: BinaryHeap<Reverse<HeapFileEntry>> =
         BinaryHeap::with_capacity(101);
 
     let walker = WalkDir::new(root)
