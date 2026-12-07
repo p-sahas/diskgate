@@ -56,9 +56,9 @@ export function ReviewQueue({
             <button
               type="button"
               onClick={onOpenConfirmModal}
-              className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white"
+              className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
             >
-              Confirm Cleanup ({items.length})…
+              Delete {items.length} Item(s)…
             </button>
           </div>
         )}
@@ -74,9 +74,9 @@ export function ReviewQueue({
         <div className="rounded-lg border border-zinc-700 bg-zinc-900/60 p-3.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-zinc-200 tabular-nums">
-              <strong>{lastReport.plan_id}:</strong> {lastReport.succeeded} moved
-              to Recycle Bin · {lastReport.blocked} blocked ·{" "}
-              {lastReport.failed} failed ·{" "}
+              <strong>{lastReport.plan_id}:</strong> {lastReport.succeeded}{" "}
+              succeeded · {lastReport.blocked} blocked · {lastReport.failed}{" "}
+              failed ·{" "}
               <span className="font-mono">
                 {formatBytes(lastReport.bytes_freed)}
               </span>{" "}
@@ -137,6 +137,11 @@ export function ReviewQueue({
                         <span className="break-all font-mono text-xs text-zinc-200">
                           {item.path}
                         </span>
+                        {item.is_git_repo && (
+                          <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            Git
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="px-3 py-1.5 text-xs text-zinc-400">

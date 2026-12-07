@@ -11,6 +11,9 @@ interface AuditLogProps {
 
 const SUCCESS_STATUSES = new Set([
   "moved_to_recycle_bin",
+  "permanently_deleted",
+  "scheduled_delete_on_reboot",
+  "removed_stale_registry",
   "trimmed_working_set",
   "terminated",
   "cleared_standby_list",
@@ -21,6 +24,12 @@ function formatStatusLabel(status: string): string {
   switch (status) {
     case "moved_to_recycle_bin":
       return "Recycle Bin";
+    case "permanently_deleted":
+      return "Force Deleted";
+    case "scheduled_delete_on_reboot":
+      return "Delete on Reboot";
+    case "removed_stale_registry":
+      return "Removed Stale Entry";
     case "trimmed_working_set":
       return "Trimmed RAM";
     case "terminated":
@@ -71,7 +80,10 @@ export function AuditLog({
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entries.filter((entry) => {
-      if (categoryFilter === "cleanup" && entry.action !== "recycle_bin") {
+      if (
+        categoryFilter === "cleanup" &&
+        !["recycle_bin", "force_delete"].includes(entry.action)
+      ) {
         return false;
       }
       if (
@@ -82,7 +94,10 @@ export function AuditLog({
       ) {
         return false;
       }
-      if (categoryFilter === "apps" && entry.action !== "launch_uninstaller") {
+      if (
+        categoryFilter === "apps" &&
+        !["launch_uninstaller", "remove_stale_registry"].includes(entry.action)
+      ) {
         return false;
       }
 

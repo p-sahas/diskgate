@@ -22,6 +22,10 @@ pub struct InstalledApp {
     pub source: String,
     pub can_uninstall_interactively: bool,
     pub last_used_heuristic: Option<String>,
+    pub is_missing_on_disk: bool,
+    pub missing_reason: Option<String>,
+    pub registry_scope: Option<String>,
+    pub registry_key_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,61 @@ fn estimate_last_used_heuristic(install_location: Option<&str>) -> Option<String
         let dt: DateTime<Utc> = t.into();
         format!("Heuristic (install exe timestamp): {}", dt.format("%Y-%m-%d"))
     })
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+pub(crate) fn detect_missing_on_disk(
+    install_location: Option<&str>,
+    uninstall_string: Option<&str>,
+    source: &str,
+) -> (bool, Option<String>) {
+    if let Some(loc_raw) = install_location {
+        let loc_clean = loc_raw.trim().trim_matches('"').trim();
+        if is_windows_drive_path(loc_clean) && !Path::new(loc_clean).exists() {
+            return (
+                true,
+                Some(format!("Install folder no longer exists: {}", loc_clean)),
+            );
+        }
+    }
+
+    if source == "win32_registry" {
+        if let Some(u_raw) = uninstall_string {
+            if let Ok(parsed) = parse_uninstall_command(u_raw) {
+                let exe = parsed.executable.trim();
+                let fname = Path::new(exe)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(exe)
+                    .to_ascii_lowercase();
+                let is_system_runner = matches!(
+                    fname.as_str(),
+                    "msiexec"
+                        | "msiexec.exe"
+                        | "rundll32"
+                        | "rundll32.exe"
+                        | "cmd"
+                        | "cmd.exe"
+                        | "powershell"
+                        | "powershell.exe"
+                        | "control"
+                        | "control.exe"
+                );
+                if !is_system_runner && is_windows_drive_path(exe) && !Path::new(exe).exists() {
+                    return (
+                        true,
+                        Some(format!("Uninstaller executable missing: {}", exe)),
+                    );
+                }
+            }
+        }
+    }
+
+    (false, None)
 }
 
 #[cfg(windows)]
@@ -171,7 +230,7 @@ fn read_win32_registry_apps() -> Vec<InstalledApp> {
                 .map(|s| strip_verbatim_prefix(s.trim()))
                 .filter(|s| !s.is_empty());
 
-            // Never use QuietUninstallString — only interactive UninstallString
+            // Never use QuietUninstallString; only interactive UninstallString
             let uninstall_string = app_key
                 .get_value::<String, _>("UninstallString")
                 .ok()
@@ -180,6 +239,11 @@ fn read_win32_registry_apps() -> Vec<InstalledApp> {
 
             let can_uninstall_interactively = uninstall_string.is_some();
             let last_used_heuristic = estimate_last_used_heuristic(install_location.as_deref());
+            let (is_missing_on_disk, missing_reason) = detect_missing_on_disk(
+                install_location.as_deref(),
+                uninstall_string.as_deref(),
+                "win32_registry",
+            );
 
             apps.push(InstalledApp {
                 id: format!("win32:{}:{}", scope, key_name),
@@ -193,6 +257,10 @@ fn read_win32_registry_apps() -> Vec<InstalledApp> {
                 source: "win32_registry".to_string(),
                 can_uninstall_interactively,
                 last_used_heuristic,
+                is_missing_on_disk,
+                missing_reason,
+                registry_scope: Some(scope.to_string()),
+                registry_key_name: Some(key_name),
             });
         }
     }
@@ -262,6 +330,8 @@ fn read_appx_packages() -> Vec<InstalledApp> {
                 .map(|s| strip_verbatim_prefix(s.trim()))
                 .filter(|s| !s.is_empty());
             let last_used_heuristic = estimate_last_used_heuristic(install_location.as_deref());
+            let (is_missing_on_disk, missing_reason) =
+                detect_missing_on_disk(install_location.as_deref(), None, "msix_appx");
 
             Some(InstalledApp {
                 id: format!("appx:{}", full_name),
@@ -275,6 +345,10 @@ fn read_appx_packages() -> Vec<InstalledApp> {
                 source: "msix_appx".to_string(),
                 can_uninstall_interactively: false,
                 last_used_heuristic,
+                is_missing_on_disk,
+                missing_reason,
+                registry_scope: None,
+                registry_key_name: None,
             })
         })
         .collect()
@@ -852,6 +926,163 @@ pub fn scan_app_leftovers(
     find_leftovers_in_dirs(app_name, publisher, install_location, &base_dirs)
 }
 
+pub(crate) fn validate_stale_registry_target(
+    registry_scope: &str,
+    registry_key_name: &str,
+    confirmed_by_user: bool,
+) -> Result<(), AppError> {
+    if !confirmed_by_user {
+        return Err(AppError::SafetyViolation {
+            path: format!("{}:{}", registry_scope, registry_key_name),
+            reason: "Removing a stale registry entry requires explicit user confirmation (confirmed_by_user = true)".to_string(),
+        });
+    }
+
+    let trimmed_key = registry_key_name.trim();
+    if trimmed_key.is_empty()
+        || trimmed_key.contains('\\')
+        || trimmed_key.contains('/')
+        || trimmed_key.contains("..")
+        || trimmed_key.contains('\0')
+    {
+        return Err(AppError::SafetyViolation {
+            path: registry_key_name.to_string(),
+            reason: "Invalid registry subkey name: path separators and traversal tokens are forbidden".to_string(),
+        });
+    }
+
+    if !matches!(registry_scope, "hklm_64" | "hklm_32" | "hkcu") {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported registry scope '{}'",
+            registry_scope
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn remove_stale_app_entry(
+    app_name: &str,
+    registry_scope: &str,
+    registry_key_name: &str,
+    confirmed_by_user: bool,
+    audit_log_path: &Path,
+) -> Result<String, AppError> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE};
+    use winreg::RegKey;
+
+    validate_stale_registry_target(registry_scope, registry_key_name, confirmed_by_user)?;
+
+    let (hive, hive_label, subkey_path) = match registry_scope {
+        "hklm_64" => (
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        "hklm_32" => (
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        "hkcu" => (
+            HKEY_CURRENT_USER,
+            "HKCU",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported registry scope '{}'",
+                other
+            )));
+        }
+    };
+
+    let full_key_desc = format!(r"{}\{}\{}", hive_label, subkey_path, registry_key_name);
+    let audit_target = format!("{} [{}]", app_name, full_key_desc);
+
+    let root_key = RegKey::predef(hive);
+    let parent_res = root_key.open_subkey_with_flags(subkey_path, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY);
+    let parent_key = match parent_res {
+        Ok(k) => k,
+        Err(err) => {
+            let msg = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                format!(
+                    "Permission denied opening '{}'. Administrator privileges are required for machine-wide entries.",
+                    full_key_desc
+                )
+            } else {
+                format!("Failed to open registry parent '{}': {}", full_key_desc, err)
+            };
+            let _ = record_audit_event(
+                audit_log_path,
+                "remove_stale_registry",
+                &audit_target,
+                0,
+                "failed",
+                Some(msg.clone()),
+                "app_manager",
+            );
+            return Err(AppError::Io(msg));
+        }
+    };
+
+    if let Err(err) = parent_key.delete_subkey_all(registry_key_name) {
+        let msg = if err.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "Permission denied deleting '{}'. Relaunch DiskGate as Administrator to remove machine-wide entries.",
+                full_key_desc
+            )
+        } else {
+            format!("Failed to remove registry entry '{}': {}", full_key_desc, err)
+        };
+        let _ = record_audit_event(
+            audit_log_path,
+            "remove_stale_registry",
+            &audit_target,
+            0,
+            "failed",
+            Some(msg.clone()),
+            "app_manager",
+        );
+        return Err(AppError::Io(msg));
+    }
+
+    record_audit_event(
+        audit_log_path,
+        "remove_stale_registry",
+        &audit_target,
+        0,
+        "removed_stale_registry",
+        None,
+        "app_manager",
+    )?;
+
+    Ok(format!(
+        "Removed stale registry entry for '{}' ({})",
+        app_name, full_key_desc
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn remove_stale_app_entry(
+    _app_name: &str,
+    _registry_scope: &str,
+    _registry_key_name: &str,
+    confirmed_by_user: bool,
+    _audit_log_path: &Path,
+) -> Result<String, AppError> {
+    if !confirmed_by_user {
+        return Err(AppError::SafetyViolation {
+            path: "registry".to_string(),
+            reason: "Confirmation required".to_string(),
+        });
+    }
+    Err(AppError::InvalidInput(
+        "Windows registry cleanup is only supported on Windows".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +1147,58 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "AcmeEditor");
         assert_eq!(results[0].size_bytes, 400);
+    }
+
+    #[test]
+    fn detects_missing_install_location_and_uninstaller_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let missing_dir = tmp.path().join("DeletedApp");
+        let missing_exe = missing_dir.join("uninstall.exe");
+
+        let (missing_loc, reason_loc) = detect_missing_on_disk(
+            Some(&missing_dir.to_string_lossy()),
+            None,
+            "win32_registry",
+        );
+        assert!(missing_loc);
+        assert!(reason_loc.unwrap_or_default().contains("Install folder"));
+
+        let (missing_unins, reason_unins) = detect_missing_on_disk(
+            None,
+            Some(&format!("\"{}\" /S", missing_exe.to_string_lossy())),
+            "win32_registry",
+        );
+        assert!(missing_unins);
+        assert!(reason_unins.unwrap_or_default().contains("Uninstaller executable missing"));
+
+        let (msi_missing, _) = detect_missing_on_disk(
+            None,
+            Some("MsiExec.exe /X{1234-5678}"),
+            "win32_registry",
+        );
+        assert!(!msi_missing);
+    }
+
+    #[test]
+    fn rejects_unconfirmed_or_unsafe_stale_registry_removal() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+
+        let unconfirmed = remove_stale_app_entry(
+            "GhostApp",
+            "hkcu",
+            "GhostAppKey",
+            false,
+            &audit_path,
+        );
+        assert!(matches!(unconfirmed, Err(AppError::SafetyViolation { .. })));
+
+        for bad_key in ["", "foo\\bar", "../escape", "bad/slash"] {
+            let res = remove_stale_app_entry("GhostApp", "hkcu", bad_key, true, &audit_path);
+            assert!(matches!(res, Err(AppError::SafetyViolation { .. })));
+        }
+
+        let bad_scope = remove_stale_app_entry("GhostApp", "hkcr", "ValidKey", true, &audit_path);
+        assert!(matches!(bad_scope, Err(AppError::InvalidInput(_))));
     }
 }

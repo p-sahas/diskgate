@@ -30,6 +30,7 @@ pub fn run() {
             commands::list_installed_apps,
             commands::launch_app_uninstaller,
             commands::open_windows_apps_settings,
+            commands::remove_stale_app_entry,
             commands::scan_app_leftovers,
             commands::get_memory_snapshot,
             commands::trim_working_sets,

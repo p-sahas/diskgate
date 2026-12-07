@@ -5,6 +5,7 @@ use crate::analyzer::{
 use crate::app_manager::{
     launch_app_uninstaller as run_launch_uninstaller, list_installed_apps as fetch_installed_apps,
     open_windows_apps_settings as launch_windows_apps_settings,
+    remove_stale_app_entry as run_remove_stale_app_entry,
     scan_app_leftovers as find_app_leftovers, InstalledApp, LeftoverCandidate,
     UninstallLaunchResult,
 };
@@ -177,6 +178,23 @@ pub fn launch_app_uninstaller(
 #[tauri::command]
 pub fn open_windows_apps_settings() -> Result<(), AppError> {
     launch_windows_apps_settings()
+}
+
+#[tauri::command]
+pub fn remove_stale_app_entry(
+    app_name: String,
+    registry_scope: String,
+    registry_key_name: String,
+    confirmed_by_user: bool,
+) -> Result<String, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_remove_stale_app_entry(
+        &app_name,
+        &registry_scope,
+        &registry_key_name,
+        confirmed_by_user,
+        &audit_path,
+    )
 }
 
 #[tauri::command]

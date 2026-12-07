@@ -101,14 +101,14 @@ fn is_unc_share_root(norm: &str) -> bool {
     parts.len() <= 2
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_junction(path: &Path, meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
     #[cfg(windows)]
     {
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
+            return std::fs::read_link(path).is_ok();
         }
     }
     false
@@ -312,7 +312,7 @@ fn verify_no_unsafe_reparse_points(path: &Path) -> Result<(), AppError> {
             reason: format!("Unable to inspect path metadata at '{}': {}", current.display(), e),
         })?;
 
-        if is_reparse_or_symlink(&meta) {
+        if is_symlink_or_junction(&current, &meta) {
             let resolved = std::fs::canonicalize(&current).map_err(|e| AppError::SafetyViolation {
                 path: path.display().to_string(),
                 reason: format!(
@@ -462,7 +462,7 @@ pub fn preview_path_status(path: &Path) -> PathSafetyStatus {
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if is_reparse_or_symlink(&meta) {
+        if is_symlink_or_junction(path, &meta) {
             if let Ok(resolved) = std::fs::canonicalize(path) {
                 let resolved_norm = normalize_windows_path(&resolved.to_string_lossy());
                 if let Err(reason) = check_denylist_normalized(&resolved_norm) {

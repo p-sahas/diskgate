@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 import { File, Folder, X } from "lucide-react";
-import type { StagedItem } from "../types/diskgate";
+import type { DeleteMode, StagedItem } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
+
+export interface ConfirmExecuteOptions {
+  allowGitOverride: boolean;
+  deleteMode: DeleteMode;
+  forceConfirmed: boolean;
+  scheduleRebootIfLocked: boolean;
+}
 
 interface ConfirmationModalProps {
   open: boolean;
@@ -9,7 +16,7 @@ interface ConfirmationModalProps {
   executing: boolean;
   errorMessage: string | null;
   onCancel: () => void;
-  onConfirmExecute: () => void;
+  onConfirmExecute: (options: ConfirmExecuteOptions) => void;
 }
 
 export function ConfirmationModal({
@@ -21,16 +28,38 @@ export function ConfirmationModal({
   onConfirmExecute,
 }: ConfirmationModalProps) {
   const [checked, setChecked] = useState(false);
+  const [allowGitOverride, setAllowGitOverride] = useState(false);
+  const [deleteMode, setDeleteMode] = useState<DeleteMode>("recycle_bin");
+  const [forceConfirmed, setForceConfirmed] = useState(false);
+  const [forceTyped, setForceTyped] = useState("");
+  const [scheduleRebootIfLocked, setScheduleRebootIfLocked] = useState(false);
 
   useEffect(() => {
     if (open) {
       setChecked(false);
+      setAllowGitOverride(false);
+      setDeleteMode("recycle_bin");
+      setForceConfirmed(false);
+      setForceTyped("");
+      setScheduleRebootIfLocked(false);
     }
   }, [open]);
 
   if (!open) return null;
 
   const totalBytes = items.reduce((acc, item) => acc + item.size, 0);
+  const hasGitItems = items.some(
+    (item) => Boolean(item.is_git_repo) || /(?:^|\\)\.git(?:\\|$)/i.test(item.path)
+  );
+  const isForceMode = deleteMode === "force_permanent";
+  const forcePhraseValid = forceTyped.trim() === "DELETE";
+
+  const canSubmit =
+    !executing &&
+    items.length > 0 &&
+    checked &&
+    (!hasGitItems || allowGitOverride) &&
+    (!isForceMode || (forceConfirmed && forcePhraseValid));
 
   return (
     <div
@@ -39,14 +68,16 @@ export function ConfirmationModal({
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
     >
-      <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-[#111113] shadow-2xl">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-[#111113] shadow-2xl">
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div>
             <h3
               id="confirm-modal-title"
               className="text-sm font-semibold text-zinc-100"
             >
-              Confirm Move to Recycle Bin
+              {isForceMode
+                ? "Confirm Permanent Force Delete"
+                : "Confirm Move to Recycle Bin"}
             </h3>
             <p className="text-xs text-zinc-400 tabular-nums">
               {items.length} item(s) · {formatBytes(totalBytes)}
@@ -64,39 +95,116 @@ export function ConfirmationModal({
         </div>
 
         <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
-          <p className="text-xs text-zinc-300">
-            All paths below will be moved to the{" "}
-            <strong className="text-zinc-100">Windows Recycle Bin</strong>{" "}
-            (not permanently deleted) after Safety Gate verification.
-          </p>
+          {/* Deletion Mode Selector (Soft Delete Default) */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label
+              className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 text-xs ${
+                !isForceMode
+                  ? "border-zinc-500 bg-zinc-900/70 text-zinc-100"
+                  : "border-zinc-800 bg-[#0b0b0d] text-zinc-400"
+              }`}
+            >
+              <input
+                type="radio"
+                name="delete-mode"
+                value="recycle_bin"
+                checked={!isForceMode}
+                disabled={executing}
+                onChange={() => {
+                  setDeleteMode("recycle_bin");
+                  setForceConfirmed(false);
+                  setForceTyped("");
+                  setScheduleRebootIfLocked(false);
+                }}
+                className="mt-0.5 accent-zinc-200"
+              />
+              <div>
+                <div className="font-medium">Move to Recycle Bin</div>
+                <div className="text-[11px] text-zinc-500">
+                  Default safe &amp; reversible delete
+                </div>
+              </div>
+            </label>
 
-          <div className="max-h-60 divide-y divide-zinc-800/80 overflow-y-auto rounded-lg border border-zinc-800 bg-[#0b0b0d]">
-            {items.map((item) => (
-              <div
-                key={item.path}
-                className="flex items-center justify-between gap-3 px-3 py-1.5 text-xs"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  {item.is_dir ? (
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  ) : (
-                    <File className="h-3.5 w-3.5 shrink-0 text-zinc-600" />
-                  )}
-                  <span className="truncate font-mono text-zinc-200">
-                    {item.path}
+            <label
+              className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 text-xs ${
+                isForceMode
+                  ? "border-rose-500/50 bg-rose-500/10 text-rose-100"
+                  : "border-zinc-800 bg-[#0b0b0d] text-zinc-400"
+              }`}
+            >
+              <input
+                type="radio"
+                name="delete-mode"
+                value="force_permanent"
+                checked={isForceMode}
+                disabled={executing}
+                onChange={() => setDeleteMode("force_permanent")}
+                className="mt-0.5 accent-rose-500"
+              />
+              <div>
+                <div className="font-medium">Force Delete (Permanent)</div>
+                <div className="text-[11px] text-zinc-500">
+                  Clears read-only/system flags; bypasses Recycle Bin
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="max-h-52 divide-y divide-zinc-800/80 overflow-y-auto rounded-lg border border-zinc-800 bg-[#0b0b0d]">
+            {items.map((item) => {
+              const isGit =
+                Boolean(item.is_git_repo) ||
+                /(?:^|\\)\.git(?:\\|$)/i.test(item.path);
+              return (
+                <div
+                  key={item.path}
+                  className="flex items-center justify-between gap-3 px-3 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {item.is_dir ? (
+                      <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    ) : (
+                      <File className="h-3.5 w-3.5 shrink-0 text-zinc-600" />
+                    )}
+                    <span className="truncate font-mono text-zinc-200">
+                      {item.path}
+                    </span>
+                    {isGit && (
+                      <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                        Git
+                      </span>
+                    )}
+                  </div>
+                  <span className="shrink-0 font-mono text-zinc-400 tabular-nums">
+                    {formatBytes(item.size)}
                   </span>
                 </div>
-                <span className="shrink-0 font-mono text-zinc-400 tabular-nums">
-                  {formatBytes(item.size)}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {errorMessage && (
             <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
               {errorMessage}
             </div>
+          )}
+
+          {hasGitItems && (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-100">
+              <input
+                type="checkbox"
+                checked={allowGitOverride}
+                disabled={executing}
+                onChange={(e) => setAllowGitOverride(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-amber-400"
+              />
+              <span>
+                <strong className="font-semibold">Git Repository Override:</strong>{" "}
+                One or more staged items contain <span className="font-mono">.git</span>{" "}
+                version history. Confirm overriding Git repository protection.
+              </span>
+            </label>
           )}
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-zinc-800 bg-[#0b0b0d] p-3 text-xs text-zinc-300">
@@ -108,11 +216,65 @@ export function ConfirmationModal({
               className="mt-0.5 h-3.5 w-3.5 accent-zinc-200"
             />
             <span>
-              I have reviewed every path above and confirm moving{" "}
-              <strong className="text-zinc-100">{items.length}</strong> item(s)
-              to the Recycle Bin.
+              I have reviewed every exact full path above and confirm processing{" "}
+              <strong className="text-zinc-100">{items.length}</strong> item(s).
             </span>
           </label>
+
+          {isForceMode && (
+            <div className="space-y-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-100">
+              <div>
+                <strong className="font-semibold">
+                  Permanent Deletion Warning:
+                </strong>{" "}
+                Items will be erased directly without entering the Recycle Bin.
+                Protected OS/root paths remain non-bypassably blocked.
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={forceConfirmed}
+                  disabled={executing}
+                  onChange={(e) => setForceConfirmed(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-rose-400"
+                />
+                <span>
+                  I understand permanent deletion is irreversible and explicitly opt
+                  in to Force Delete.
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2 text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={scheduleRebootIfLocked}
+                  disabled={executing}
+                  onChange={(e) => setScheduleRebootIfLocked(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-rose-400"
+                />
+                <span>
+                  If locked by another process, schedule deletion on next reboot
+                  (requires Administrator)
+                </span>
+              </label>
+
+              <div className="pt-1">
+                <label className="block text-[11px] text-rose-200">
+                  Type <span className="font-mono font-semibold">DELETE</span> to
+                  unlock Force Delete:
+                </label>
+                <input
+                  type="text"
+                  value={forceTyped}
+                  disabled={executing}
+                  onChange={(e) => setForceTyped(e.target.value)}
+                  placeholder="DELETE"
+                  className="mt-1 w-full rounded border border-rose-500/40 bg-[#0b0b0d] px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-rose-400 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3.5">
@@ -126,12 +288,27 @@ export function ConfirmationModal({
           </button>
           <button
             type="button"
-            onClick={onConfirmExecute}
-            disabled={!checked || executing || items.length === 0}
-            className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-40"
+            onClick={() =>
+              onConfirmExecute({
+                allowGitOverride: hasGitItems && allowGitOverride,
+                deleteMode,
+                forceConfirmed: isForceMode && forceConfirmed,
+                scheduleRebootIfLocked: isForceMode && scheduleRebootIfLocked,
+              })
+            }
+            disabled={!canSubmit}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold disabled:opacity-40 ${
+              isForceMode
+                ? "bg-rose-600 text-white hover:bg-rose-500"
+                : "bg-zinc-100 text-zinc-950 hover:bg-white"
+            }`}
           >
             {executing
-              ? "Moving…"
+              ? isForceMode
+                ? "Force Deleting…"
+                : "Moving…"
+              : isForceMode
+              ? `Force Delete ${items.length} Item(s)`
               : `Move ${items.length} Item(s) to Recycle Bin`}
           </button>
         </div>

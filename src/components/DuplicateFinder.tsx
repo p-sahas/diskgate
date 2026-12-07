@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Trash2 } from "lucide-react";
 import type {
   DriveInfo,
   DuplicateGroup,
@@ -25,8 +25,11 @@ import {
 interface DuplicateFinderProps {
   drives: DriveInfo[];
   stagedPaths: Set<string>;
+  stagedCount: number;
   onToggleStage: (item: StagedItem) => void;
   onStageMany: (items: StagedItem[]) => void;
+  onRequestDeleteItem: (item: StagedItem) => void;
+  onOpenConfirmModal: () => void;
 }
 
 const MIN_SIZE_OPTIONS = [
@@ -39,8 +42,11 @@ const MIN_SIZE_OPTIONS = [
 export function DuplicateFinder({
   drives,
   stagedPaths,
+  stagedCount,
   onToggleStage,
   onStageMany,
+  onRequestDeleteItem,
+  onOpenConfirmModal,
 }: DuplicateFinderProps) {
   const [targetPath, setTargetPath] = useState("");
   const [minSize, setMinSize] = useState<number>(1024 * 1024);
@@ -122,13 +128,14 @@ export function DuplicateFinder({
   const stageDuplicatesKeepFirst = (group: DuplicateGroup) => {
     const extras: StagedItem[] = group.files
       .slice(1)
-      .filter((f) => !f.is_protected)
+      .filter((f) => !f.is_protected && !f.is_git_repo)
       .map((f) => ({
         path: f.path,
         name: f.name,
         size: group.file_size,
         is_dir: false,
         source: "duplicate_finder",
+        is_git_repo: f.is_git_repo,
       }));
     if (extras.length > 0) {
       onStageMany(extras);
@@ -189,6 +196,16 @@ export function DuplicateFinder({
             Cancel
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenConfirmModal}
+          disabled={stagedCount === 0}
+          className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:border disabled:border-zinc-800 disabled:bg-zinc-900 disabled:text-zinc-600"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          {stagedCount > 0 ? `Delete (${stagedCount})…` : "Delete"}
+        </button>
       </div>
 
       {scanning && progress && (
@@ -308,6 +325,7 @@ export function DuplicateFinder({
                                   size: group.file_size,
                                   is_dir: false,
                                   source: "duplicate_finder",
+                                  is_git_repo: file.is_git_repo,
                                 })
                               }
                               className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
@@ -318,6 +336,25 @@ export function DuplicateFinder({
                             {idx === 0 && (
                               <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
                                 1st
+                              </span>
+                            )}
+                            {file.is_git_repo && (
+                              <span
+                                title={
+                                  file.protection_reason ??
+                                  "Git repository (.git override required on execute)"
+                                }
+                                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                              >
+                                Git
+                              </span>
+                            )}
+                            {file.is_protected && (
+                              <span
+                                title={file.protection_reason ?? "Protected"}
+                                className="text-[11px] text-rose-400"
+                              >
+                                Protected
                               </span>
                             )}
                           </div>
@@ -332,6 +369,28 @@ export function DuplicateFinder({
                               className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={file.is_protected}
+                              title={
+                                file.is_protected
+                                  ? file.protection_reason ?? "Protected"
+                                  : "Delete (Review & Confirm)"
+                              }
+                              onClick={() =>
+                                onRequestDeleteItem({
+                                  path: file.path,
+                                  name: file.name,
+                                  size: group.file_size,
+                                  is_dir: false,
+                                  source: "duplicate_finder",
+                                  is_git_repo: file.is_git_repo,
+                                })
+                              }
+                              className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           </div>
                         </div>

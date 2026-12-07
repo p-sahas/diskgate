@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { AppManager } from "./components/AppManager";
 import { AuditLog } from "./components/AuditLog";
-import { ConfirmationModal } from "./components/ConfirmationModal";
+import {
+  ConfirmationModal,
+  type ConfirmExecuteOptions,
+} from "./components/ConfirmationModal";
 import { DriveOverview } from "./components/DriveOverview";
 import { DuplicateFinder } from "./components/DuplicateFinder";
 import { MemoryManager } from "./components/MemoryManager";
@@ -303,45 +306,84 @@ export function App() {
     setStagedItems((prev) => prev.filter((i) => i.path !== path));
   }, []);
 
-  const handleConfirmCleanup = useCallback(async () => {
-    if (stagedItems.length === 0) return;
-    setExecutingCleanup(true);
+  const handleOpenConfirmModal = useCallback(() => {
     setCleanupError(null);
+    setConfirmOpen(true);
+  }, []);
 
-    try {
-      const report = await executeCleanupPlan({
-        items: stagedItems.map((item) => ({
-          path: item.path,
-          expected_size_bytes: item.size,
-          is_dir: item.is_dir,
-          source: item.source,
-        })),
-        confirmed_by_user: true,
-        allow_git_override: false,
-      });
-
-      setLastReport(report);
-      setStagedItems([]);
-      setConfirmOpen(false);
-      selectTab("queue");
-      await Promise.all([loadAudit(), loadDrives()]);
-
-      if (scanSummary?.root_path) {
-        try {
-          const updated = await startScan(scanSummary.root_path);
-          setScanSummary(updated);
-          const rootListing = await getFolderChildren(updated.root_path);
-          setCurrentListing(rootListing);
-        } catch {
-          // Ignore post-cleanup refresh failure
-        }
+  const handleRequestDeleteItem = useCallback((item: StagedItem) => {
+    setStagedItems((prev) => {
+      if (prev.some((i) => i.path === item.path)) {
+        return prev;
       }
-    } catch (err) {
-      setCleanupError(extractErrorMessage(err));
-    } finally {
-      setExecutingCleanup(false);
-    }
-  }, [stagedItems, selectTab, loadAudit, loadDrives, scanSummary]);
+      return [...prev, item];
+    });
+    setCleanupError(null);
+    setConfirmOpen(true);
+  }, []);
+
+  const handleConfirmCleanup = useCallback(
+    async (opts: ConfirmExecuteOptions) => {
+      if (stagedItems.length === 0) return;
+      const previousPath = currentListing?.current_path;
+      setExecutingCleanup(true);
+      setCleanupError(null);
+
+      try {
+        const report = await executeCleanupPlan({
+          items: stagedItems.map((item) => ({
+            path: item.path,
+            expected_size_bytes: item.size,
+            is_dir: item.is_dir,
+            source: item.source,
+          })),
+          confirmed_by_user: true,
+          allow_git_override: opts.allowGitOverride,
+          delete_mode: opts.deleteMode,
+          force_confirmed: opts.forceConfirmed,
+          schedule_reboot_if_locked: opts.scheduleRebootIfLocked,
+        });
+
+        setLastReport(report);
+        setStagedItems([]);
+        setConfirmOpen(false);
+        selectTab("queue");
+        await Promise.all([loadAudit(), loadDrives()]);
+
+        if (scanSummary?.root_path) {
+          try {
+            const updated = await startScan(scanSummary.root_path);
+            setScanSummary(updated);
+            if (previousPath) {
+              try {
+                const preservedListing = await getFolderChildren(previousPath);
+                setCurrentListing(preservedListing);
+                return;
+              } catch {
+                // Fall back to scan root if previous folder was removed
+              }
+            }
+            const rootListing = await getFolderChildren(updated.root_path);
+            setCurrentListing(rootListing);
+          } catch {
+            // Ignore post-cleanup refresh failure
+          }
+        }
+      } catch (err) {
+        setCleanupError(extractErrorMessage(err));
+      } finally {
+        setExecutingCleanup(false);
+      }
+    },
+    [
+      stagedItems,
+      currentListing?.current_path,
+      selectTab,
+      loadAudit,
+      loadDrives,
+      scanSummary,
+    ]
+  );
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0b0b0d] text-zinc-200">
@@ -400,13 +442,10 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setCleanupError(null);
-                  setConfirmOpen(true);
-                }}
-                className="rounded bg-zinc-100 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-white"
+                onClick={handleOpenConfirmModal}
+                className="rounded bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500"
               >
-                Confirm…
+                Delete ({stagedItems.length})…
               </button>
             </div>
           )}
@@ -434,19 +473,25 @@ export function App() {
               currentListing={currentListing}
               scanError={scanError}
               stagedPaths={stagedPaths}
+              stagedCount={stagedItems.length}
               onScanPath={(path) => void handleScanPath(path)}
               onCancelScan={() => void handleCancelScan()}
               onPickFolder={handlePickFolder}
               onNavigateFolder={(path) => void handleNavigateFolder(path)}
               onToggleStage={handleToggleStage}
+              onRequestDeleteItem={handleRequestDeleteItem}
+              onOpenConfirmModal={handleOpenConfirmModal}
             />
           </div>
 
           <div className={activeTab === "cleanup" ? "block" : "hidden"}>
             <SmartCleanup
               stagedPaths={stagedPaths}
+              stagedCount={stagedItems.length}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
+              onRequestDeleteItem={handleRequestDeleteItem}
+              onOpenConfirmModal={handleOpenConfirmModal}
             />
           </div>
 
@@ -454,13 +499,17 @@ export function App() {
             <DuplicateFinder
               drives={drives}
               stagedPaths={stagedPaths}
+              stagedCount={stagedItems.length}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
+              onRequestDeleteItem={handleRequestDeleteItem}
+              onOpenConfirmModal={handleOpenConfirmModal}
             />
           </div>
 
           <div className={activeTab === "apps" ? "block" : "hidden"}>
             <AppManager
+              isActive={activeTab === "apps"}
               stagedPaths={stagedPaths}
               onToggleStage={handleToggleStage}
               onRefreshAudit={() => void loadAudit()}
@@ -510,7 +559,7 @@ export function App() {
         onCancel={() => {
           if (!executingCleanup) setConfirmOpen(false);
         }}
-        onConfirmExecute={() => void handleConfirmCleanup()}
+        onConfirmExecute={(opts) => void handleConfirmCleanup(opts)}
       />
     </div>
   );

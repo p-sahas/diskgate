@@ -1,5 +1,7 @@
 use crate::error::AppError;
-use crate::safety::guard::{normalize_windows_path, validate_path_for_deletion, GuardOptions};
+use crate::safety::guard::{
+    is_symlink_or_junction, normalize_windows_path, validate_path_for_deletion, GuardOptions,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -7,6 +9,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+fn default_delete_mode() -> String {
+    "recycle_bin".to_string()
+}
 
 static PLAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +33,12 @@ pub struct CleanupPlan {
     pub confirmed_by_user: bool,
     #[serde(default)]
     pub allow_git_override: bool,
+    #[serde(default = "default_delete_mode")]
+    pub delete_mode: String,
+    #[serde(default)]
+    pub force_confirmed: bool,
+    #[serde(default)]
+    pub schedule_reboot_if_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,8 +95,134 @@ fn append_audit_entry(audit_log_path: &Path, entry: &AuditLogEntry) -> Result<()
     Ok(())
 }
 
+#[cfg(windows)]
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn clear_readonly_attributes(path: &Path) {
+    #[cfg(windows)]
+    {
+        let wide = to_wide_null(path);
+        // SAFETY: `wide` is a valid null-terminated UTF-16 path slice passed for the duration of the call.
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let mut perms = meta.permissions();
+            let mode = perms.mode();
+            if (mode & 0o200) == 0 {
+                perms.set_mode(mode | 0o200);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+}
+
+fn force_remove_tree(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    clear_readonly_attributes(path);
+
+    if is_symlink_or_junction(path, &meta) {
+        if meta.is_dir() {
+            return fs::remove_dir(path);
+        }
+        return fs::remove_file(path);
+    }
+
+    if meta.is_dir() {
+        for entry_res in fs::read_dir(path)? {
+            let entry = entry_res?;
+            force_remove_tree(&entry.path())?;
+        }
+        clear_readonly_attributes(path);
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(windows)]
+fn schedule_delete_on_reboot(path: &Path) -> Result<(), String> {
+    if !crate::memory::is_process_elevated() {
+        return Err("Scheduling delete-on-reboot requires Administrator privileges".to_string());
+    }
+    let wide = to_wide_null(path);
+    // SAFETY: `wide` is a valid null-terminated UTF-16 string and `lpNewFileName` is NULL as documented for `MOVEFILE_DELAY_UNTIL_REBOOT`.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            wide.as_ptr(),
+            std::ptr::null(),
+            windows_sys::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn schedule_delete_on_reboot(_path: &Path) -> Result<(), String> {
+    Err("Delete-on-reboot scheduling is only supported on Windows".to_string())
+}
+
+struct AuditWriteCtx<'a> {
+    audit_log_path: &'a Path,
+    plan_id: &'a str,
+    action: &'a str,
+}
+
+impl<'a> AuditWriteCtx<'a> {
+    fn record(
+        &self,
+        outcomes: &mut Vec<CleanupItemOutcome>,
+        idx: usize,
+        item: &CleanupItem,
+        size_bytes: u64,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), AppError> {
+        let ts = Utc::now().to_rfc3339();
+        let entry_id = format!("{}-{}", self.plan_id, idx);
+        let outcome = CleanupItemOutcome {
+            path: item.path.clone(),
+            size_bytes,
+            status: status.to_string(),
+            error: error.clone(),
+            timestamp: ts.clone(),
+        };
+        let log_entry = AuditLogEntry {
+            id: entry_id,
+            timestamp: ts,
+            plan_id: self.plan_id.to_string(),
+            action: self.action.to_string(),
+            path: item.path.clone(),
+            size_bytes,
+            status: status.to_string(),
+            error,
+            source: item.source.clone(),
+        };
+        append_audit_entry(self.audit_log_path, &log_entry)?;
+        outcomes.push(outcome);
+        Ok(())
+    }
+}
+
 /// Executes a user-confirmed cleanup plan.
-/// Phase 1 strictly routes all deletions to the OS Recycle Bin via `trash::delete`.
+/// Defaults strictly to moving items to the OS Recycle Bin via `trash::delete`.
+/// Opt-in `delete_mode = "force_permanent"` requires `force_confirmed = true`.
 pub fn execute_cleanup_plan(
     plan: CleanupPlan,
     audit_log_path: &Path,
@@ -99,10 +240,45 @@ pub fn execute_cleanup_plan(
         ));
     }
 
+    let mode = if plan.delete_mode.trim().is_empty() {
+        "recycle_bin"
+    } else {
+        plan.delete_mode.trim()
+    };
+
+    let is_force = match mode {
+        "recycle_bin" => false,
+        "force_permanent" => {
+            if !plan.force_confirmed {
+                return Err(AppError::SafetyViolation {
+                    path: "<cleanup_plan>".to_string(),
+                    reason: "Force permanent deletion requires explicit secondary confirmation (force_confirmed = true)".to_string(),
+                });
+            }
+            true
+        }
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported delete_mode '{}'",
+                other
+            )));
+        }
+    };
+
     let seq = PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let now = Utc::now();
     let plan_id = format!("plan-{}-{}", now.timestamp_millis(), seq);
     let executed_at = now.to_rfc3339();
+    let action_name = if is_force {
+        "force_delete"
+    } else {
+        "recycle_bin"
+    };
+    let audit_ctx = AuditWriteCtx {
+        audit_log_path,
+        plan_id: &plan_id,
+        action: action_name,
+    };
 
     let guard_opts = GuardOptions {
         allow_git_override: plan.allow_git_override,
@@ -121,58 +297,16 @@ pub fn execute_cleanup_plan(
             continue;
         }
 
-        let ts = Utc::now().to_rfc3339();
-        let entry_id = format!("{}-{}", plan_id, idx);
-
         let validated = match validate_path_for_deletion(Path::new(&item.path), &guard_opts) {
             Ok(v) => v,
             Err(AppError::SafetyViolation { reason, .. }) => {
                 blocked += 1;
-                let outcome = CleanupItemOutcome {
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "blocked".to_string(),
-                    error: Some(reason.clone()),
-                    timestamp: ts.clone(),
-                };
-                let log_entry = AuditLogEntry {
-                    id: entry_id,
-                    timestamp: ts,
-                    plan_id: plan_id.clone(),
-                    action: "recycle_bin".to_string(),
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "blocked".to_string(),
-                    error: Some(reason),
-                    source: item.source.clone(),
-                };
-                append_audit_entry(audit_log_path, &log_entry)?;
-                outcomes.push(outcome);
+                audit_ctx.record(&mut outcomes, idx, item, 0, "blocked", Some(reason))?;
                 continue;
             }
             Err(err) => {
                 failed += 1;
-                let msg = err.to_string();
-                let outcome = CleanupItemOutcome {
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "failed".to_string(),
-                    error: Some(msg.clone()),
-                    timestamp: ts.clone(),
-                };
-                let log_entry = AuditLogEntry {
-                    id: entry_id,
-                    timestamp: ts,
-                    plan_id: plan_id.clone(),
-                    action: "recycle_bin".to_string(),
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "failed".to_string(),
-                    error: Some(msg),
-                    source: item.source.clone(),
-                };
-                append_audit_entry(audit_log_path, &log_entry)?;
-                outcomes.push(outcome);
+                audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(err.to_string()))?;
                 continue;
             }
         };
@@ -187,54 +321,76 @@ pub fn execute_cleanup_plan(
             0
         };
 
-        match trash::delete(&validated.trash_path) {
-            Ok(()) => {
-                succeeded += 1;
-                bytes_freed = bytes_freed.saturating_add(size_bytes);
-                let outcome = CleanupItemOutcome {
-                    path: item.path.clone(),
-                    size_bytes,
-                    status: "moved_to_recycle_bin".to_string(),
-                    error: None,
-                    timestamp: ts.clone(),
-                };
-                let log_entry = AuditLogEntry {
-                    id: entry_id,
-                    timestamp: ts,
-                    plan_id: plan_id.clone(),
-                    action: "recycle_bin".to_string(),
-                    path: item.path.clone(),
-                    size_bytes,
-                    status: "moved_to_recycle_bin".to_string(),
-                    error: None,
-                    source: item.source.clone(),
-                };
-                append_audit_entry(audit_log_path, &log_entry)?;
-                outcomes.push(outcome);
+        if is_force {
+            match force_remove_tree(&validated.canonical_path) {
+                Ok(()) => {
+                    succeeded += 1;
+                    bytes_freed = bytes_freed.saturating_add(size_bytes);
+                    audit_ctx.record(
+                        &mut outcomes,
+                        idx,
+                        item,
+                        size_bytes,
+                        "permanently_deleted",
+                        None,
+                    )?;
+                }
+                Err(err) if plan.schedule_reboot_if_locked => {
+                    match schedule_delete_on_reboot(&validated.trash_path) {
+                        Ok(()) => {
+                            succeeded += 1;
+                            audit_ctx.record(
+                                &mut outcomes,
+                                idx,
+                                item,
+                                0,
+                                "scheduled_delete_on_reboot",
+                                Some(format!(
+                                    "Locked right now ({}); scheduled deletion on next reboot",
+                                    err
+                                )),
+                            )?;
+                        }
+                        Err(reboot_err) => {
+                            failed += 1;
+                            audit_ctx.record(
+                                &mut outcomes,
+                                idx,
+                                item,
+                                0,
+                                "failed",
+                                Some(format!(
+                                    "Force delete failed ({}); reboot schedule failed ({})",
+                                    err, reboot_err
+                                )),
+                            )?;
+                        }
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(err.to_string()))?;
+                }
             }
-            Err(err) => {
-                failed += 1;
-                let msg = AppError::TrashError(err.to_string()).to_string();
-                let outcome = CleanupItemOutcome {
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "failed".to_string(),
-                    error: Some(msg.clone()),
-                    timestamp: ts.clone(),
-                };
-                let log_entry = AuditLogEntry {
-                    id: entry_id,
-                    timestamp: ts,
-                    plan_id: plan_id.clone(),
-                    action: "recycle_bin".to_string(),
-                    path: item.path.clone(),
-                    size_bytes: 0,
-                    status: "failed".to_string(),
-                    error: Some(msg),
-                    source: item.source.clone(),
-                };
-                append_audit_entry(audit_log_path, &log_entry)?;
-                outcomes.push(outcome);
+        } else {
+            match trash::delete(&validated.trash_path) {
+                Ok(()) => {
+                    succeeded += 1;
+                    bytes_freed = bytes_freed.saturating_add(size_bytes);
+                    audit_ctx.record(
+                        &mut outcomes,
+                        idx,
+                        item,
+                        size_bytes,
+                        "moved_to_recycle_bin",
+                        None,
+                    )?;
+                }
+                Err(err) => {
+                    failed += 1;
+                    let msg = AppError::TrashError(err.to_string()).to_string();
+                    audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(msg))?;
+                }
             }
         }
     }
@@ -331,6 +487,9 @@ mod tests {
             }],
             confirmed_by_user: false,
             allow_git_override: false,
+            delete_mode: "recycle_bin".to_string(),
+            force_confirmed: false,
+            schedule_reboot_if_locked: false,
         };
 
         let res = execute_cleanup_plan(plan, &audit_path);
@@ -352,6 +511,9 @@ mod tests {
             }],
             confirmed_by_user: true,
             allow_git_override: false,
+            delete_mode: "recycle_bin".to_string(),
+            force_confirmed: false,
+            schedule_reboot_if_locked: false,
         };
 
         let report = execute_cleanup_plan(plan, &audit_path).unwrap();
@@ -365,5 +527,93 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].status, "blocked");
         assert_eq!(logs[0].path, r"C:\Windows\System32");
+    }
+
+    #[test]
+    fn force_delete_rejects_without_force_confirmed() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+
+        let plan = CleanupPlan {
+            items: vec![CleanupItem {
+                path: tmp.path().join("dummy.txt").to_string_lossy().to_string(),
+                expected_size_bytes: 10,
+                is_dir: false,
+                source: "test".to_string(),
+            }],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "force_permanent".to_string(),
+            force_confirmed: false,
+            schedule_reboot_if_locked: false,
+        };
+
+        let res = execute_cleanup_plan(plan, &audit_path);
+        assert!(matches!(res, Err(AppError::SafetyViolation { .. })));
+        assert!(!audit_path.exists());
+    }
+
+    #[test]
+    fn force_delete_removes_readonly_tree_and_audits() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+        let target_dir = tmp.path().join("stubborn_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        let ro_file = target_dir.join("readonly.txt");
+        fs::write(&ro_file, b"locked content").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        let plan = CleanupPlan {
+            items: vec![CleanupItem {
+                path: target_dir.to_string_lossy().to_string(),
+                expected_size_bytes: 14,
+                is_dir: true,
+                source: "storage_explorer".to_string(),
+            }],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "force_permanent".to_string(),
+            force_confirmed: true,
+            schedule_reboot_if_locked: false,
+        };
+
+        let report = execute_cleanup_plan(plan, &audit_path).unwrap();
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.blocked, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.outcomes[0].status, "permanently_deleted");
+        assert!(!target_dir.exists());
+
+        let logs = read_audit_log(&audit_path, None).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].action, "force_delete");
+        assert_eq!(logs[0].status, "permanently_deleted");
+    }
+
+    #[test]
+    fn force_delete_still_blocks_protected_system_path() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+
+        let plan = CleanupPlan {
+            items: vec![CleanupItem {
+                path: r"C:\Windows\System32".to_string(),
+                expected_size_bytes: 1024,
+                is_dir: true,
+                source: "storage_explorer".to_string(),
+            }],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "force_permanent".to_string(),
+            force_confirmed: true,
+            schedule_reboot_if_locked: true,
+        };
+
+        let report = execute_cleanup_plan(plan, &audit_path).unwrap();
+        assert_eq!(report.blocked, 1);
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.outcomes[0].status, "blocked");
     }
 }

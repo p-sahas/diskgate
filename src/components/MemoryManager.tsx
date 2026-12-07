@@ -429,7 +429,7 @@ export function MemoryManager({
                             {formatBytes(proc.virtual_memory_bytes)}
                           </td>
                           <td className="px-3 py-1 text-right text-[11px] text-zinc-600">
-                            {proc.is_protected ? "Locked" : "—"}
+                            {proc.is_protected ? "Locked" : "-"}
                           </td>
                         </tr>
                       ))}

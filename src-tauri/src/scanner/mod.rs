@@ -1,5 +1,7 @@
 use crate::error::AppError;
-use crate::safety::guard::{normalize_windows_path, preview_path_status, strip_verbatim_prefix};
+use crate::safety::guard::{
+    is_symlink_or_junction, normalize_windows_path, preview_path_status, strip_verbatim_prefix,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -10,12 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 use sysinfo::Disks;
-
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
-
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
@@ -63,6 +59,7 @@ pub struct FolderEntry {
     pub percent_of_parent: f64,
     pub modified_at: Option<i64>,
     pub is_protected: bool,
+    pub is_git_repo: bool,
     pub protection_reason: Option<String>,
 }
 
@@ -73,6 +70,7 @@ pub struct LargestFileEntry {
     pub size: u64,
     pub modified_at: Option<i64>,
     pub is_protected: bool,
+    pub is_git_repo: bool,
     pub protection_reason: Option<String>,
 }
 
@@ -186,19 +184,6 @@ fn display_name_for_path(path: &Path) -> String {
         }
     }
     normalize_display_path(path)
-}
-
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 struct ScannedFile {
@@ -315,12 +300,12 @@ fn scan_dir_recursive<F: FnMut(ScanProgress) + Send>(
             continue;
         };
 
-        if is_reparse_or_symlink(&meta) {
+        let child_path = entry.path();
+        if is_symlink_or_junction(&child_path, &meta) {
             ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
-        let child_path = entry.path();
         let child_name = entry.file_name().to_string_lossy().to_string();
         let child_display = normalize_display_path(&child_path);
         let child_mtime = system_time_to_unix_secs(meta.modified().ok());
@@ -558,7 +543,8 @@ where
                 path,
                 size,
                 modified_at,
-                is_protected: !safety.allowed,
+                is_protected: !safety.allowed && !safety.is_git_repo,
+                is_git_repo: safety.is_git_repo,
                 protection_reason: safety.reason,
             }
         })
@@ -621,7 +607,8 @@ pub fn get_children(index: &ScanIndex, target_path: &str) -> Result<FolderListin
                         file_count: child.file_count,
                         percent_of_parent: pct,
                         modified_at: child.modified_at,
-                        is_protected: !safety.allowed,
+                        is_protected: !safety.allowed && !safety.is_git_repo,
+                        is_git_repo: safety.is_git_repo,
                         protection_reason: safety.reason,
                     }
                 })

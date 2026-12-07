@@ -39,6 +39,7 @@ export interface FolderEntry {
   percent_of_parent: number;
   modified_at: number | null;
   is_protected: boolean;
+  is_git_repo: boolean;
   protection_reason: string | null;
 }
 
@@ -48,6 +49,7 @@ export interface LargestFileEntry {
   size: number;
   modified_at: number | null;
   is_protected: boolean;
+  is_git_repo: boolean;
   protection_reason: string | null;
 }
 
@@ -87,6 +89,7 @@ export interface StagedItem {
   size: number;
   is_dir: boolean;
   source: string;
+  is_git_repo?: boolean;
 }
 
 export interface CleanupItem {
@@ -96,10 +99,15 @@ export interface CleanupItem {
   source: string;
 }
 
+export type DeleteMode = "recycle_bin" | "force_permanent";
+
 export interface CleanupPlan {
   items: CleanupItem[];
   confirmed_by_user: boolean;
   allow_git_override: boolean;
+  delete_mode: DeleteMode;
+  force_confirmed: boolean;
+  schedule_reboot_if_locked: boolean;
 }
 
 export interface CleanupItemOutcome {
@@ -169,6 +177,7 @@ export interface CleanupCandidate {
   is_dir: boolean;
   age_days: number | null;
   is_protected: boolean;
+  is_git_repo: boolean;
   protection_reason: string | null;
 }
 
@@ -193,6 +202,10 @@ export interface InstalledApp {
   source: string;
   can_uninstall_interactively: boolean;
   last_used_heuristic: string | null;
+  is_missing_on_disk: boolean;
+  missing_reason: string | null;
+  registry_scope: string | null;
+  registry_key_name: string | null;
 }
 
 export interface UninstallLaunchResult {
@@ -314,6 +327,7 @@ export interface DuplicateFileEntry {
   name: string;
   modified_at: number | null;
   is_protected: boolean;
+  is_git_repo: boolean;
   protection_reason: string | null;
 }
 

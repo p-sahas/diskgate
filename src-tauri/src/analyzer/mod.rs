@@ -53,6 +53,7 @@ pub struct DuplicateFileEntry {
     pub name: String,
     pub modified_at: Option<i64>,
     pub is_protected: bool,
+    pub is_git_repo: bool,
     pub protection_reason: Option<String>,
 }
 
@@ -530,7 +531,8 @@ where
                         path: f.display_path,
                         name: f.name,
                         modified_at: f.modified_at,
-                        is_protected: !safety.allowed,
+                        is_protected: !safety.allowed && !safety.is_git_repo,
+                        is_git_repo: safety.is_git_repo,
                         protection_reason: safety.reason,
                     }
                 })

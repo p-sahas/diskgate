@@ -15,7 +15,7 @@ export function formatNumber(n: number): string {
 }
 
 export function formatUnixSeconds(unixSecs: number | null): string {
-  if (unixSecs === null || !Number.isFinite(unixSecs)) return "—";
+  if (unixSecs === null || !Number.isFinite(unixSecs)) return "-";
   const date = new Date(unixSecs * 1000);
   return date.toLocaleDateString("en-US", {
     year: "numeric",

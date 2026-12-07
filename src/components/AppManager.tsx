@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, X } from "lucide-react";
 import type {
   InstalledApp,
@@ -12,17 +12,20 @@ import {
   launchAppUninstaller,
   listInstalledApps,
   openWindowsAppsSettings,
+  removeStaleAppEntry,
   revealInExplorer,
   scanAppLeftovers,
 } from "../lib/tauri";
 
 interface AppManagerProps {
+  isActive: boolean;
   stagedPaths: Set<string>;
   onToggleStage: (item: StagedItem) => void;
   onRefreshAudit: () => void;
 }
 
 export function AppManager({
+  isActive,
   stagedPaths,
   onToggleStage,
   onRefreshAudit,
@@ -45,12 +48,21 @@ export function AppManager({
   const [scanningLeftovers, setScanningLeftovers] = useState(false);
   const [leftovers, setLeftovers] = useState<LeftoverCandidate[]>([]);
 
+  const [staleConfirmApp, setStaleConfirmApp] = useState<InstalledApp | null>(
+    null
+  );
+  const [staleConfirmChecked, setStaleConfirmChecked] = useState(false);
+  const [removingStale, setRemovingStale] = useState(false);
+  const [staleMessage, setStaleMessage] = useState<string | null>(null);
+  const lastLoadedAtRef = useRef<number>(0);
+
   const loadApps = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const list = await listInstalledApps();
       setApps(list);
+      lastLoadedAtRef.current = Date.now();
     } catch (err) {
       setError(extractErrorMessage(err));
     } finally {
@@ -62,10 +74,33 @@ export function AppManager({
     void loadApps();
   }, [loadApps]);
 
+  useEffect(() => {
+    if (!isActive) return;
+    const onFocus = () => {
+      if (loading) return;
+      if (Date.now() - lastLoadedAtRef.current < 2500) return;
+      void loadApps();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [isActive, loading, loadApps]);
+
+  const missingCount = useMemo(
+    () => apps.filter((a) => a.is_missing_on_disk).length,
+    [apps]
+  );
+
   const filteredApps = useMemo(() => {
     const q = search.trim().toLowerCase();
     return apps.filter((app) => {
-      if (sourceFilter !== "all" && app.source !== sourceFilter) return false;
+      if (sourceFilter === "missing" && !app.is_missing_on_disk) return false;
+      if (
+        sourceFilter !== "all" &&
+        sourceFilter !== "missing" &&
+        app.source !== sourceFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         app.name.toLowerCase().includes(q) ||
@@ -137,6 +172,42 @@ export function AppManager({
     }
   };
 
+  const handleOpenStaleConfirm = (app: InstalledApp) => {
+    setStaleConfirmApp(app);
+    setStaleConfirmChecked(false);
+    setError(null);
+  };
+
+  const handleConfirmRemoveStale = async () => {
+    if (
+      !staleConfirmApp ||
+      !staleConfirmApp.registry_scope ||
+      !staleConfirmApp.registry_key_name
+    ) {
+      return;
+    }
+    setRemovingStale(true);
+    setError(null);
+    setStaleMessage(null);
+    try {
+      const msg = await removeStaleAppEntry(
+        staleConfirmApp.name,
+        staleConfirmApp.registry_scope,
+        staleConfirmApp.registry_key_name,
+        true
+      );
+      setStaleMessage(msg);
+      setLeftoverTargetApp(staleConfirmApp);
+      setStaleConfirmApp(null);
+      onRefreshAudit();
+      await loadApps();
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setRemovingStale(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3">
@@ -151,6 +222,7 @@ export function AppManager({
         <div className="flex items-center gap-1">
           {[
             { id: "all", label: `All (${apps.length})` },
+            { id: "missing", label: `Missing (${missingCount})` },
             { id: "win32_registry", label: "Win32" },
             { id: "msix_appx", label: "AppX" },
           ].map((tab) => (
@@ -182,6 +254,12 @@ export function AppManager({
       {error && (
         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
           {error}
+        </div>
+      )}
+
+      {staleMessage && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-200">
+          {staleMessage}
         </div>
       )}
 
@@ -344,9 +422,22 @@ export function AppManager({
                             {app.version}
                           </span>
                         )}
+                        {app.is_missing_on_disk && (
+                          <span
+                            title={
+                              app.missing_reason ??
+                              "Install folder or uninstaller missing from disk"
+                            }
+                            className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                          >
+                            Missing on Disk
+                          </span>
+                        )}
                       </div>
                       <div className="truncate text-xs text-zinc-500">
-                        {app.publisher ?? "Unknown publisher"}
+                        {app.is_missing_on_disk && app.missing_reason
+                          ? app.missing_reason
+                          : app.publisher ?? "Unknown publisher"}
                       </div>
                     </td>
                     <td className="px-3 py-1.5 text-xs text-zinc-400">
@@ -355,10 +446,10 @@ export function AppManager({
                     <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-200 tabular-nums">
                       {app.estimated_size_bytes > 0
                         ? formatBytes(app.estimated_size_bytes)
-                        : "—"}
+                        : "-"}
                     </td>
                     <td className="px-3 py-1.5 text-xs text-zinc-500">
-                      <div>{app.install_date ?? "—"}</div>
+                      <div>{app.install_date ?? "-"}</div>
                       {app.last_used_heuristic && (
                         <div className="truncate text-[11px] text-zinc-600">
                           {app.last_used_heuristic}
@@ -367,7 +458,7 @@ export function AppManager({
                     </td>
                     <td className="px-3 py-1.5 text-right">
                       <div className="inline-flex items-center gap-1.5">
-                        {app.install_location && (
+                        {app.install_location && !app.is_missing_on_disk && (
                           <button
                             type="button"
                             title="Open install folder in Explorer"
@@ -386,8 +477,19 @@ export function AppManager({
                         >
                           Leftovers
                         </button>
-                        {app.can_uninstall_interactively &&
-                        app.uninstall_string ? (
+                        {app.is_missing_on_disk &&
+                        app.source === "win32_registry" &&
+                        app.registry_scope &&
+                        app.registry_key_name ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenStaleConfirm(app)}
+                            className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                          >
+                            Remove Entry…
+                          </button>
+                        ) : app.can_uninstall_interactively &&
+                          app.uninstall_string ? (
                           <button
                             type="button"
                             onClick={() => handleOpenUninstallConfirm(app)}
@@ -478,6 +580,85 @@ export function AppManager({
                 className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-40"
               >
                 {launching ? "Launching…" : "Launch Uninstaller"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Stale Registry Removal Modal */}
+      {staleConfirmApp && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg overflow-hidden rounded-xl border border-zinc-700 bg-[#111113] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Remove Stale Software Entry
+              </h3>
+              <button
+                type="button"
+                onClick={() => !removingStale && setStaleConfirmApp(null)}
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 p-5 text-xs text-zinc-300">
+              <p>
+                Remove the Windows Uninstall registry entry for{" "}
+                <strong className="text-zinc-100">{staleConfirmApp.name}</strong>.
+                This only removes the stale Add/Remove Programs listing because its
+                files are already gone.
+              </p>
+
+              {staleConfirmApp.missing_reason && (
+                <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+                  {staleConfirmApp.missing_reason}
+                </div>
+              )}
+
+              <div className="rounded border border-zinc-800 bg-[#0b0b0d] p-3">
+                <div className="text-[11px] text-zinc-500">Registry Key</div>
+                <div className="mt-1 break-all font-mono text-zinc-200">
+                  {staleConfirmApp.registry_scope} \{" "}
+                  {staleConfirmApp.registry_key_name}
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded border border-zinc-800 bg-[#0b0b0d] p-3">
+                <input
+                  type="checkbox"
+                  checked={staleConfirmChecked}
+                  onChange={(e) => setStaleConfirmChecked(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-zinc-200"
+                />
+                <span>
+                  I confirm removing this stale registry entry and logging the
+                  action to the Audit Log.
+                </span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setStaleConfirmApp(null)}
+                disabled={removingStale}
+                className="rounded-md border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmRemoveStale()}
+                disabled={!staleConfirmChecked || removingStale}
+                className="rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+              >
+                {removingStale ? "Removing…" : "Remove Stale Entry"}
               </button>
             </div>
           </div>

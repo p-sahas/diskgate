@@ -5,6 +5,7 @@ import {
   ExternalLink,
   File,
   Folder,
+  Trash2,
 } from "lucide-react";
 import type {
   DriveInfo,
@@ -40,11 +41,14 @@ interface StorageExplorerProps {
   currentListing: FolderListing | null;
   scanError: string | null;
   stagedPaths: Set<string>;
+  stagedCount: number;
   onScanPath: (path: string) => void;
   onCancelScan: () => void;
   onPickFolder: () => Promise<void>;
   onNavigateFolder: (path: string) => void;
   onToggleStage: (item: StagedItem) => void;
+  onRequestDeleteItem: (item: StagedItem) => void;
+  onOpenConfirmModal: () => void;
 }
 
 export function StorageExplorer({
@@ -55,11 +59,14 @@ export function StorageExplorer({
   currentListing,
   scanError,
   stagedPaths,
+  stagedCount,
   onScanPath,
   onCancelScan,
   onPickFolder,
   onNavigateFolder,
   onToggleStage,
+  onRequestDeleteItem,
+  onOpenConfirmModal,
 }: StorageExplorerProps) {
   const [subTab, setSubTab] = useState<ExplorerSubTab>("folders");
   const [selectedDrive, setSelectedDrive] = useState<string>("");
@@ -157,6 +164,7 @@ export function StorageExplorer({
       size: entry.size,
       is_dir: entry.is_dir,
       source: "storage_explorer",
+      is_git_repo: entry.is_git_repo,
     });
   };
 
@@ -167,6 +175,7 @@ export function StorageExplorer({
       size: file.size,
       is_dir: false,
       source: "largest_files",
+      is_git_repo: file.is_git_repo,
     });
   };
 
@@ -185,7 +194,7 @@ export function StorageExplorer({
           >
             {drives.map((d) => (
               <option key={d.mount_point} value={d.mount_point}>
-                {d.mount_point} — {d.name} ({formatBytes(d.used_bytes)} used)
+                {d.mount_point} {d.name} ({formatBytes(d.used_bytes)} used)
               </option>
             ))}
           </select>
@@ -215,6 +224,26 @@ export function StorageExplorer({
             className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
           >
             Browse…
+          </button>
+
+          {!isScanning && scanSummary?.root_path && (
+            <button
+              type="button"
+              onClick={() => onScanPath(scanSummary.root_path)}
+              className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              Rescan
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenConfirmModal}
+            disabled={stagedCount === 0}
+            className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:border disabled:border-zinc-800 disabled:bg-zinc-900 disabled:text-zinc-600"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {stagedCount > 0 ? `Delete (${stagedCount})…` : "Delete"}
           </button>
         </div>
 
@@ -396,7 +425,7 @@ export function StorageExplorer({
                       </button>
                     </th>
                     <th className="w-24 px-3 py-2">Modified</th>
-                    <th className="w-28 px-3 py-2 text-right">Status</th>
+                    <th className="w-32 px-3 py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60">
@@ -478,6 +507,17 @@ export function StorageExplorer({
                           </td>
                           <td className="px-3 py-1.5 text-right">
                             <div className="inline-flex items-center gap-2">
+                              {entry.is_git_repo && (
+                                <span
+                                  title={
+                                    entry.protection_reason ??
+                                    "Git repository (.git override required on execute)"
+                                  }
+                                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                >
+                                  Git
+                                </span>
+                              )}
                               {entry.is_protected && (
                                 <span
                                   title={entry.protection_reason ?? "Protected"}
@@ -493,6 +533,28 @@ export function StorageExplorer({
                                 className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                               >
                                 <ExternalLink className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={entry.is_protected}
+                                title={
+                                  entry.is_protected
+                                    ? entry.protection_reason ?? "Protected"
+                                    : "Delete (Review & Confirm)"
+                                }
+                                onClick={() =>
+                                  onRequestDeleteItem({
+                                    path: entry.path,
+                                    name: entry.name,
+                                    size: entry.size,
+                                    is_dir: entry.is_dir,
+                                    source: "storage_explorer",
+                                    is_git_repo: entry.is_git_repo,
+                                  })
+                                }
+                                className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
                               </button>
                             </div>
                           </td>
@@ -513,7 +575,7 @@ export function StorageExplorer({
                     <th className="px-3 py-2">File &amp; Path</th>
                     <th className="w-28 px-3 py-2 text-right">Size</th>
                     <th className="w-24 px-3 py-2">Modified</th>
-                    <th className="w-24 px-3 py-2 text-right">Open</th>
+                    <th className="w-28 px-3 py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60">
@@ -557,6 +619,17 @@ export function StorageExplorer({
                         </td>
                         <td className="px-3 py-1.5 text-right">
                           <div className="inline-flex items-center gap-2">
+                            {file.is_git_repo && (
+                              <span
+                                title={
+                                  file.protection_reason ??
+                                  "Git repository (.git override required on execute)"
+                                }
+                                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                              >
+                                Git
+                              </span>
+                            )}
                             {file.is_protected && (
                               <span
                                 title={file.protection_reason ?? "Protected"}
@@ -572,6 +645,28 @@ export function StorageExplorer({
                               className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={file.is_protected}
+                              title={
+                                file.is_protected
+                                  ? file.protection_reason ?? "Protected"
+                                  : "Delete (Review & Confirm)"
+                              }
+                              onClick={() =>
+                                onRequestDeleteItem({
+                                  path: file.path,
+                                  name: file.name,
+                                  size: file.size,
+                                  is_dir: false,
+                                  source: "largest_files",
+                                  is_git_repo: file.is_git_repo,
+                                })
+                              }
+                              className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           </div>
                         </td>

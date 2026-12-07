@@ -104,6 +104,20 @@ export async function openWindowsAppsSettings(): Promise<void> {
   return invoke<void>("open_windows_apps_settings");
 }
 
+export async function removeStaleAppEntry(
+  appName: string,
+  registryScope: string,
+  registryKeyName: string,
+  confirmedByUser: boolean
+): Promise<string> {
+  return invoke<string>("remove_stale_app_entry", {
+    appName,
+    registryScope,
+    registryKeyName,
+    confirmedByUser,
+  });
+}
+
 export async function scanAppLeftovers(
   appName: string,
   publisher: string | null,

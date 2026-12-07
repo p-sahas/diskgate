@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ExternalLink, X } from "lucide-react";
+import { ExternalLink, Trash2, X } from "lucide-react";
 import type {
   CleanupCandidate,
   SmartScanResult,
@@ -15,16 +15,22 @@ import {
 
 interface SmartCleanupProps {
   stagedPaths: Set<string>;
+  stagedCount: number;
   onToggleStage: (item: StagedItem) => void;
   onStageMany: (items: StagedItem[]) => void;
+  onRequestDeleteItem: (item: StagedItem) => void;
+  onOpenConfirmModal: () => void;
 }
 
 const STORAGE_KEY_ROOTS = "diskgate.smartCleanupRoots";
 
 export function SmartCleanup({
   stagedPaths,
+  stagedCount,
   onToggleStage,
   onStageMany,
+  onRequestDeleteItem,
+  onOpenConfirmModal,
 }: SmartCleanupProps) {
   const [searchRoots, setSearchRoots] = useState<string[]>(() => {
     try {
@@ -102,13 +108,17 @@ export function SmartCleanup({
   const stageAllSafe = () => {
     if (!result) return;
     const safeItems: StagedItem[] = result.candidates
-      .filter((c) => c.risk.toLowerCase() === "safe" && !c.is_protected)
+      .filter(
+        (c) =>
+          c.risk.toLowerCase() === "safe" && !c.is_protected && !c.is_git_repo
+      )
       .map((c) => ({
         path: c.path,
         name: `${c.rule_name}: ${c.path.split("\\").pop() ?? c.path}`,
         size: c.size_bytes,
         is_dir: c.is_dir,
         source: `smart_cleanup:${c.rule_id}`,
+        is_git_repo: c.is_git_repo,
       }));
     if (safeItems.length > 0) {
       onStageMany(safeItems);
@@ -121,6 +131,7 @@ export function SmartCleanup({
     size: c.size_bytes,
     is_dir: c.is_dir,
     source: `smart_cleanup:${c.rule_id}`,
+    is_git_repo: c.is_git_repo,
   });
 
   const categories = [
@@ -234,13 +245,24 @@ export function SmartCleanup({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={stageAllSafe}
-              className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-            >
-              Stage All Safe
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={stageAllSafe}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                Stage All Safe
+              </button>
+              <button
+                type="button"
+                onClick={onOpenConfirmModal}
+                disabled={stagedCount === 0}
+                className="inline-flex items-center gap-1.5 rounded bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500 disabled:border disabled:border-zinc-800 disabled:bg-zinc-900 disabled:text-zinc-600"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {stagedCount > 0 ? `Delete (${stagedCount})…` : "Delete"}
+              </button>
+            </div>
           </div>
 
           {filteredCandidates.length > 0 ? (
@@ -254,7 +276,7 @@ export function SmartCleanup({
                     <th className="w-28 px-3 py-2 text-right">Size</th>
                     <th className="w-20 px-3 py-2 text-right">Files</th>
                     <th className="w-16 px-3 py-2 text-right">Age</th>
-                    <th className="w-14 px-3 py-2 text-right">Open</th>
+                    <th className="w-20 px-3 py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60">
@@ -286,6 +308,17 @@ export function SmartCleanup({
                             <span className="font-medium text-zinc-100">
                               {c.rule_name}
                             </span>
+                            {c.is_git_repo && (
+                              <span
+                                title={
+                                  c.protection_reason ??
+                                  "Git repository (.git override required on execute)"
+                                }
+                                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                              >
+                                Git
+                              </span>
+                            )}
                             {c.is_protected && (
                               <span
                                 title={c.protection_reason ?? "Protected"}
@@ -309,17 +342,32 @@ export function SmartCleanup({
                           {formatNumber(c.file_count)}
                         </td>
                         <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-500 tabular-nums">
-                          {c.age_days !== null ? `${c.age_days}d` : "—"}
+                          {c.age_days !== null ? `${c.age_days}d` : "-"}
                         </td>
                         <td className="px-3 py-1.5 text-right">
-                          <button
-                            type="button"
-                            title="Open in File Explorer"
-                            onClick={() => void handleReveal(c.path)}
-                            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="Open in File Explorer"
+                              onClick={() => void handleReveal(c.path)}
+                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={c.is_protected}
+                              title={
+                                c.is_protected
+                                  ? c.protection_reason ?? "Protected"
+                                  : "Delete (Review & Confirm)"
+                              }
+                              onClick={() => onRequestDeleteItem(toStagedItem(c))}
+                              className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
