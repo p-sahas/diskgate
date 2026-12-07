@@ -143,3 +143,44 @@ rules:
     description: "Downloaded PyTorch model checkpoints. Re-downloading may take significant bandwidth."
     paths:
       - "%USERPROFILE%/.cache/torch/hub"
+
+  - id: cargo_registry_cache
+    name: "Rust Cargo Registry Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Downloaded .crate archives cached by Cargo. Re-fetched automatically on next build."
+    paths:
+      - "%USERPROFILE%/.cargo/registry/cache"
+
+  - id: stale_venv_plain
+    name: "Python venv/ Directories"
+    category: "dev_bloat"
+    risk: "review"
+    description: "Python virtual environments (with pyvenv.cfg) not modified in over 30 days."
+    match_dir_name: "venv"
+    require_sibling_file: "pyvenv.cfg"
+    min_age_days: 30
+
+  - id: stale_next_cache
+    name: "Next.js .next/ Build Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Compiled Next.js build output folders."
+    match_dir_name: ".next"
+    min_age_days: 14
+
+  - id: stale_turbo_cache
+    name: "Turborepo .turbo/ Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Local Turborepo task cache folders."
+    match_dir_name: ".turbo"
+    min_age_days: 7
+
+  - id: stale_pytest_cache
+    name: "Python .pytest_cache/ Folders"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Pytest local test cache directories."
+    match_dir_name: ".pytest_cache"
+    min_age_days: 7

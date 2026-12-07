@@ -74,10 +74,12 @@ export async function getCleanupRules(): Promise<CleanupRulesFile> {
 }
 
 export async function scanSmartCleanup(
-  searchRoots?: string[]
+  searchRoots?: string[],
+  ignoreMinAge = false
 ): Promise<SmartScanResult> {
   return invoke<SmartScanResult>("scan_smart_cleanup", {
     searchRoots: searchRoots && searchRoots.length > 0 ? searchRoots : null,
+    ignoreMinAge,
   });
 }
 
@@ -96,6 +98,10 @@ export async function launchAppUninstaller(
     uninstallString,
     confirmedByUser,
   });
+}
+
+export async function openWindowsAppsSettings(): Promise<void> {
+  return invoke<void>("open_windows_apps_settings");
 }
 
 export async function scanAppLeftovers(

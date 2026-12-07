@@ -110,24 +110,39 @@ fn default_project_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(home) = dirs::home_dir() {
-        for sub in [
-            "Projects",
-            "Development",
-            "source",
-            "dev",
-            "Code",
-            "workspace",
-            "repos",
-            "Documents",
-        ] {
-            let candidate = home.join(sub);
-            if candidate.is_dir() {
-                let norm = normalize_windows_path(&candidate.to_string_lossy());
-                if seen.insert(norm) {
-                    roots.push(candidate);
-                }
+    const DEV_SUBDIRS: &[&str] = &[
+        "Projects",
+        "Development",
+        "source",
+        "dev",
+        "Code",
+        "workspace",
+        "repos",
+    ];
+
+    let mut try_push = |candidate: PathBuf| {
+        if candidate.is_dir() {
+            let norm = normalize_windows_path(&candidate.to_string_lossy());
+            if seen.insert(norm) {
+                roots.push(candidate);
             }
+        }
+    };
+
+    if let Some(home) = dirs::home_dir() {
+        for sub in DEV_SUBDIRS {
+            try_push(home.join(sub));
+        }
+        try_push(home.join("Documents"));
+    }
+
+    for drive in crate::scanner::list_drives() {
+        if drive.is_removable {
+            continue;
+        }
+        let mount = PathBuf::from(&drive.mount_point);
+        for sub in DEV_SUBDIRS {
+            try_push(mount.join(sub));
         }
     }
 
@@ -210,23 +225,26 @@ fn resolve_rule_paths(pattern: &str) -> Vec<PathBuf> {
 fn push_candidate(
     rule: &CleanupRule,
     target: &Path,
+    ignore_min_age: bool,
     seen_paths: &mut HashSet<String>,
     out: &mut Vec<CleanupCandidate>,
 ) {
-    let display_path = strip_verbatim_prefix(&target.to_string_lossy());
+    let display_path = strip_verbatim_prefix(&target.to_string_lossy()).replace('/', r"\");
     let norm = normalize_windows_path(&display_path);
     if norm.is_empty() || !seen_paths.insert(norm) {
         return;
     }
 
     let age_days = entry_age_days(target);
-    if let Some(min_days) = rule.min_age_days {
-        if let Some(age) = age_days {
-            if age < min_days {
+    if !ignore_min_age {
+        if let Some(min_days) = rule.min_age_days {
+            if let Some(age) = age_days {
+                if age < min_days {
+                    return;
+                }
+            } else {
                 return;
             }
-        } else {
-            return;
         }
     }
 
@@ -256,6 +274,7 @@ fn push_candidate(
 pub fn scan_rules_with_roots(
     rules_file: &CleanupRulesFile,
     search_roots: Option<Vec<String>>,
+    ignore_min_age: bool,
 ) -> Result<SmartScanResult, AppError> {
     let roots: Vec<PathBuf> = match search_roots {
         Some(list) if !list.is_empty() => list
@@ -272,7 +291,7 @@ pub fn scan_rules_with_roots(
     for rule in &rules_file.rules {
         for pat in &rule.paths {
             for target in resolve_rule_paths(pat) {
-                push_candidate(rule, &target, &mut seen_paths, &mut candidates);
+                push_candidate(rule, &target, ignore_min_age, &mut seen_paths, &mut candidates);
             }
         }
 
@@ -319,16 +338,17 @@ pub fn scan_rules_with_roots(
                     }
                     let entry_path = entry.path();
                     if let Some(ref req_file) = sibling_req {
-                        let has_sibling = entry_path
-                            .parent()
-                            .map(|p| p.join(req_file).exists())
-                            .unwrap_or(false);
+                        let has_sibling = entry_path.join(req_file).exists()
+                            || entry_path
+                                .parent()
+                                .map(|p| p.join(req_file).exists())
+                                .unwrap_or(false);
                         if !has_sibling {
                             continue;
                         }
                     }
 
-                    push_candidate(rule, &entry_path, &mut seen_paths, &mut candidates);
+                    push_candidate(rule, &entry_path, ignore_min_age, &mut seen_paths, &mut candidates);
                 }
             }
         }
@@ -358,9 +378,12 @@ pub fn scan_rules_with_roots(
     })
 }
 
-pub fn scan_smart_cleanup(search_roots: Option<Vec<String>>) -> Result<SmartScanResult, AppError> {
+pub fn scan_smart_cleanup(
+    search_roots: Option<Vec<String>>,
+    ignore_min_age: bool,
+) -> Result<SmartScanResult, AppError> {
     let rules_file = load_cleanup_rules()?;
-    scan_rules_with_roots(&rules_file, search_roots)
+    scan_rules_with_roots(&rules_file, search_roots, ignore_min_age)
 }
 
 #[cfg(test)]
@@ -446,6 +469,7 @@ mod tests {
         let result = scan_rules_with_roots(
             &rules_file,
             Some(vec![tmp.path().to_string_lossy().to_string()]),
+            false,
         )
         .unwrap();
 
@@ -458,5 +482,44 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.rule_id == "test_nm" && c.size_bytes == 256));
+    }
+
+    #[test]
+    fn ignore_min_age_surfaces_fresh_dev_directories() {
+        let tmp = TempDir::new().unwrap();
+        let nm = tmp.path().join("app").join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(nm.join("a.js"), vec![1u8; 128]).unwrap();
+
+        let rules_file = CleanupRulesFile {
+            version: 1,
+            rules: vec![CleanupRule {
+                id: "stale_nm".to_string(),
+                name: "Stale node_modules".to_string(),
+                category: "dev_bloat".to_string(),
+                risk: "review".to_string(),
+                description: "JS".to_string(),
+                paths: vec![],
+                match_dir_name: Some("node_modules".to_string()),
+                require_sibling_file: None,
+                min_age_days: Some(30),
+            }],
+        };
+
+        let stale_only = scan_rules_with_roots(
+            &rules_file,
+            Some(vec![tmp.path().to_string_lossy().to_string()]),
+            false,
+        )
+        .unwrap();
+        assert!(stale_only.candidates.is_empty());
+
+        let all_ages = scan_rules_with_roots(
+            &rules_file,
+            Some(vec![tmp.path().to_string_lossy().to_string()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(all_ages.candidates.len(), 1);
     }
 }

@@ -1,14 +1,3 @@
-import {
-  AppWindow,
-  CopyCheck,
-  Cpu,
-  FolderSearch,
-  HardDrive,
-  History,
-  ListChecks,
-  ShieldCheck,
-  Sparkles,
-} from "lucide-react";
 import type { NavTab } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
 
@@ -25,7 +14,6 @@ interface NavGroup {
   items: Array<{
     id: NavTab;
     label: string;
-    icon: typeof HardDrive;
     badge?: string;
   }>;
 }
@@ -41,80 +29,66 @@ export function Sidebar({
     {
       heading: "Storage",
       items: [
-        { id: "overview", label: "Drive Overview", icon: HardDrive },
-        { id: "explorer", label: "Storage Explorer", icon: FolderSearch },
-        { id: "cleanup", label: "Smart Cleanup", icon: Sparkles },
-        { id: "duplicates", label: "Duplicate Finder", icon: CopyCheck },
+        { id: "overview", label: "Drives" },
+        { id: "explorer", label: "Explorer" },
+        { id: "cleanup", label: "Packages & Cache" },
+        { id: "duplicates", label: "Duplicates" },
       ],
     },
     {
       heading: "System",
       items: [
-        { id: "apps", label: "App Manager", icon: AppWindow },
-        { id: "memory", label: "Memory (RAM)", icon: Cpu },
+        { id: "apps", label: "Applications" },
+        { id: "memory", label: "Memory" },
       ],
     },
     {
-      heading: "Supervision",
+      heading: "Safety",
       items: [
         {
           id: "queue",
           label: "Review Queue",
-          icon: ListChecks,
           badge: stagedCount > 0 ? String(stagedCount) : undefined,
         },
-        { id: "audit", label: "Audit Log", icon: History },
+        { id: "audit", label: "Audit Log" },
       ],
     },
   ];
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950">
-      <div className="flex items-center gap-3 border-b border-zinc-800/80 px-5 py-4">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 ring-1 ring-emerald-500/40">
-          <ShieldCheck className="h-5 w-5 text-emerald-400" />
-        </div>
-        <div>
-          <h1 className="text-base font-semibold tracking-tight text-zinc-100">
-            DiskGate
-          </h1>
-          <p className="text-[11px] font-medium text-zinc-400">
-            Supervised Disk &amp; RAM
-          </p>
-        </div>
+    <aside className="flex h-full w-52 shrink-0 flex-col border-r border-zinc-800/90 bg-[#111113]">
+      <div className="flex h-11 items-center justify-between border-b border-zinc-800/90 px-4">
+        <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+          DiskGate
+        </span>
+        {isScanning && (
+          <span className="text-[11px] text-zinc-400">Scanning…</span>
+        )}
       </div>
 
-      <nav className="flex-1 space-y-4 overflow-y-auto p-3">
+      <nav className="flex-1 space-y-5 overflow-y-auto px-2.5 py-3">
         {groups.map((group) => (
           <div key={group.heading}>
-            <div className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="mb-1 px-2.5 text-[11px] font-medium text-zinc-500">
               {group.heading}
             </div>
             <div className="space-y-0.5">
               {group.items.map((item) => {
-                const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => onSelectTab(item.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
+                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors ${
                       active
-                        ? "bg-zinc-800/90 text-zinc-100 ring-1 ring-zinc-700"
-                        : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                        ? "bg-zinc-800/90 font-medium text-zinc-100"
+                        : "text-zinc-400 hover:bg-zinc-800/40 hover:text-zinc-200"
                     }`}
                   >
-                    <span className="flex items-center gap-2.5">
-                      <Icon
-                        className={`h-4 w-4 ${
-                          active ? "text-emerald-400" : "text-zinc-500"
-                        }`}
-                      />
-                      {item.label}
-                    </span>
+                    <span>{item.label}</span>
                     {item.badge && (
-                      <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-300 tabular-nums">
+                      <span className="rounded bg-zinc-700/80 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 tabular-nums">
                         {item.badge}
                       </span>
                     )}
@@ -126,38 +100,21 @@ export function Sidebar({
         ))}
       </nav>
 
-      <div className="space-y-3 border-t border-zinc-800/80 p-4">
-        {stagedCount > 0 && (
+      <div className="border-t border-zinc-800/90 px-4 py-3 text-[11px] text-zinc-500">
+        {stagedCount > 0 ? (
           <button
             type="button"
             onClick={() => onSelectTab("queue")}
-            className="w-full rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-left transition-colors hover:bg-amber-500/15"
+            className="w-full text-left text-zinc-300 hover:text-white"
           >
-            <div className="text-xs font-semibold text-amber-300">
-              {stagedCount} {stagedCount === 1 ? "item" : "items"} staged
-            </div>
-            <div className="mt-0.5 text-xs text-zinc-300 tabular-nums">
-              {formatBytes(stagedBytes)} queued for review
-            </div>
+            {stagedCount} staged ·{" "}
+            <span className="font-mono tabular-nums">
+              {formatBytes(stagedBytes)}
+            </span>
           </button>
+        ) : (
+          <span>Recycle Bin · Supervised</span>
         )}
-
-        <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Safety Gate Active</span>
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-            Recycle Bin default · Protected paths &amp; system PIDs locked ·
-            Supervised only.
-          </p>
-          {isScanning && (
-            <div className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-sky-400">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
-              Read-only scan running…
-            </div>
-          )}
-        </div>
       </div>
     </aside>
   );

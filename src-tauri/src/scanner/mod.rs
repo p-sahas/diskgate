@@ -1,14 +1,21 @@
 use crate::error::AppError;
 use crate::safety::guard::{normalize_windows_path, preview_path_status, strip_verbatim_prefix};
-use jwalk::WalkDir;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 use sysinfo::Disks;
+
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
@@ -125,7 +132,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
             0.0
         };
 
-        let mount_point = disk.mount_point().to_string_lossy().to_string();
+        let mount_point = strip_verbatim_prefix(&disk.mount_point().to_string_lossy())
+            .replace('/', r"\");
         let raw_name = disk.name().to_string_lossy().trim().to_string();
         let name = if raw_name.is_empty() {
             format!("Local Disk ({})", mount_point.trim_end_matches('\\'))
@@ -158,6 +166,18 @@ fn system_time_to_unix_secs(st: Option<std::time::SystemTime>) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+fn normalize_display_path(raw: &Path) -> String {
+    let mut s = strip_verbatim_prefix(&raw.to_string_lossy()).replace('/', r"\");
+    if s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        s.push('\\');
+    } else {
+        while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes()[1] == b':') {
+            s.pop();
+        }
+    }
+    s
+}
+
 fn display_name_for_path(path: &Path) -> String {
     if let Some(name) = path.file_name() {
         let s = name.to_string_lossy().to_string();
@@ -165,7 +185,276 @@ fn display_name_for_path(path: &Path) -> String {
             return s;
         }
     }
-    strip_verbatim_prefix(&path.to_string_lossy())
+    normalize_display_path(path)
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+struct ScannedFile {
+    name: String,
+    path: String,
+    size: u64,
+    modified_at: Option<i64>,
+}
+
+struct ScannedSubtree {
+    name: String,
+    path: String,
+    modified_at: Option<i64>,
+    total_size: u64,
+    total_files: u64,
+    files: Vec<ScannedFile>,
+    subdirs: Vec<ScannedSubtree>,
+}
+
+struct WalkCounters<'a, F: FnMut(ScanProgress) + Send> {
+    root_display: &'a str,
+    started: Instant,
+    cancel_flag: &'a AtomicBool,
+    files_scanned: AtomicU64,
+    dirs_scanned: AtomicU64,
+    bytes_scanned: AtomicU64,
+    skipped_entries: AtomicU64,
+    last_emit: Mutex<Instant>,
+    on_progress: Mutex<&'a mut F>,
+}
+
+impl<'a, F: FnMut(ScanProgress) + Send> WalkCounters<'a, F> {
+    fn maybe_emit(&self, current_path: &str) {
+        let Ok(mut last) = self.last_emit.try_lock() else {
+            return;
+        };
+        if last.elapsed().as_millis() < 120 {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+
+        if let Ok(mut cb) = self.on_progress.lock() {
+            cb(ScanProgress {
+                root_path: self.root_display.to_string(),
+                files_scanned: self.files_scanned.load(Ordering::Relaxed),
+                dirs_scanned: self.dirs_scanned.load(Ordering::Relaxed),
+                bytes_scanned: self.bytes_scanned.load(Ordering::Relaxed),
+                current_path: current_path.to_string(),
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
+            });
+        }
+    }
+}
+
+fn scan_dir_recursive<F: FnMut(ScanProgress) + Send>(
+    dir_path: &Path,
+    name: String,
+    display_path: String,
+    modified_at: Option<i64>,
+    depth: usize,
+    ctx: &WalkCounters<'_, F>,
+) -> Result<ScannedSubtree, AppError> {
+    if ctx.cancel_flag.load(Ordering::Relaxed) {
+        return Err(AppError::ScanCancelled);
+    }
+
+    if depth > 256 {
+        ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
+        return Ok(ScannedSubtree {
+            name,
+            path: display_path,
+            modified_at,
+            total_size: 0,
+            total_files: 0,
+            files: Vec::new(),
+            subdirs: Vec::new(),
+        });
+    }
+
+    let entries = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(_) => {
+            ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
+            return Ok(ScannedSubtree {
+                name,
+                path: display_path,
+                modified_at,
+                total_size: 0,
+                total_files: 0,
+                files: Vec::new(),
+                subdirs: Vec::new(),
+            });
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut pending_dirs: Vec<(PathBuf, String, String, Option<i64>)> = Vec::new();
+    let mut local_size: u64 = 0;
+    let mut local_files: u64 = 0;
+
+    for entry_res in entries {
+        if ctx.cancel_flag.load(Ordering::Relaxed) {
+            return Err(AppError::ScanCancelled);
+        }
+
+        let Ok(entry) = entry_res else {
+            ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+
+        let Ok(meta) = entry.metadata() else {
+            ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+
+        if is_reparse_or_symlink(&meta) {
+            ctx.skipped_entries.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let child_path = entry.path();
+        let child_name = entry.file_name().to_string_lossy().to_string();
+        let child_display = normalize_display_path(&child_path);
+        let child_mtime = system_time_to_unix_secs(meta.modified().ok());
+
+        if meta.is_dir() {
+            ctx.dirs_scanned.fetch_add(1, Ordering::Relaxed);
+            pending_dirs.push((child_path, child_name, child_display, child_mtime));
+        } else {
+            let sz = meta.len();
+            local_size = local_size.saturating_add(sz);
+            local_files = local_files.saturating_add(1);
+            ctx.files_scanned.fetch_add(1, Ordering::Relaxed);
+            ctx.bytes_scanned.fetch_add(sz, Ordering::Relaxed);
+
+            if (local_files & 63) == 0 {
+                ctx.maybe_emit(&child_display);
+            }
+
+            files.push(ScannedFile {
+                name: child_name,
+                path: child_display,
+                size: sz,
+                modified_at: child_mtime,
+            });
+        }
+    }
+
+    ctx.maybe_emit(&display_path);
+
+    let subdirs: Vec<ScannedSubtree> = pending_dirs
+        .into_par_iter()
+        .map(|(p, n, d, m)| scan_dir_recursive(&p, n, d, m, depth + 1, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut total_size = local_size;
+    let mut total_files = local_files;
+    for sub in &subdirs {
+        total_size = total_size.saturating_add(sub.total_size);
+        total_files = total_files.saturating_add(sub.total_files);
+    }
+
+    Ok(ScannedSubtree {
+        name,
+        path: display_path,
+        modified_at,
+        total_size,
+        total_files,
+        files,
+        subdirs,
+    })
+}
+
+type HeapFileEntry = (u64, String, String, Option<i64>);
+
+fn flatten_subtree(
+    tree: ScannedSubtree,
+    parent_id: Option<usize>,
+    nodes: &mut Vec<FileNode>,
+    path_to_id: &mut HashMap<String, usize>,
+    children_by_id: &mut HashMap<usize, Vec<usize>>,
+    top_files_heap: &mut BinaryHeap<Reverse<HeapFileEntry>>,
+) {
+    let dir_id = nodes.len();
+    let dir_norm = normalize_windows_path(&tree.path);
+    path_to_id.insert(dir_norm, dir_id);
+
+    nodes.push(FileNode {
+        id: dir_id,
+        parent_id,
+        name: tree.name,
+        path: tree.path,
+        size: tree.total_size,
+        is_dir: true,
+        file_count: tree.total_files,
+        modified_at: tree.modified_at,
+    });
+
+    if let Some(pid) = parent_id {
+        children_by_id.entry(pid).or_default().push(dir_id);
+    }
+
+    let mut direct_children = Vec::with_capacity(tree.files.len() + tree.subdirs.len());
+
+    for file in tree.files {
+        if top_files_heap.len() < 100 {
+            top_files_heap.push(Reverse((
+                file.size,
+                file.path.clone(),
+                file.name.clone(),
+                file.modified_at,
+            )));
+        } else if let Some(&Reverse((min_sz, _, _, _))) = top_files_heap.peek() {
+            if file.size > min_sz {
+                top_files_heap.pop();
+                top_files_heap.push(Reverse((
+                    file.size,
+                    file.path.clone(),
+                    file.name.clone(),
+                    file.modified_at,
+                )));
+            }
+        }
+
+        let fid = nodes.len();
+        nodes.push(FileNode {
+            id: fid,
+            parent_id: Some(dir_id),
+            name: file.name,
+            path: file.path,
+            size: file.size,
+            is_dir: false,
+            file_count: 1,
+            modified_at: file.modified_at,
+        });
+        direct_children.push(fid);
+    }
+
+    if !direct_children.is_empty() {
+        children_by_id
+            .entry(dir_id)
+            .or_default()
+            .extend(direct_children);
+    }
+
+    for sub in tree.subdirs {
+        flatten_subtree(
+            sub,
+            Some(dir_id),
+            nodes,
+            path_to_id,
+            children_by_id,
+            top_files_heap,
+        );
+    }
 }
 
 pub fn scan_directory<F>(
@@ -174,200 +463,87 @@ pub fn scan_directory<F>(
     mut on_progress: F,
 ) -> Result<(ScanSummary, ScanIndex), AppError>
 where
-    F: FnMut(ScanProgress),
+    F: FnMut(ScanProgress) + Send,
 {
-    if !root.exists() {
-        return Err(AppError::NotFound(root.display().to_string()));
+    let root_norm_input = normalize_display_path(root);
+    let root_path = PathBuf::from(&root_norm_input);
+
+    if !root_path.exists() {
+        return Err(AppError::NotFound(root_norm_input));
     }
-    if !root.is_dir() {
+    if !root_path.is_dir() {
         return Err(AppError::InvalidInput(format!(
             "Scan target '{}' is not a directory",
-            root.display()
+            root_norm_input
         )));
     }
 
-    let root_display = strip_verbatim_prefix(&root.to_string_lossy());
-    let root_norm = normalize_windows_path(&root_display);
     let started = Instant::now();
-    let mut last_emit = Instant::now();
+    let root_mtime = fs::metadata(&root_path)
+        .ok()
+        .and_then(|m| system_time_to_unix_secs(m.modified().ok()));
+    let root_name = display_name_for_path(&root_path);
 
-    let mut nodes: Vec<FileNode> = Vec::with_capacity(4096);
-    let mut depths: Vec<usize> = Vec::with_capacity(4096);
-    let mut parent_norms: Vec<Option<String>> = Vec::with_capacity(4096);
-    let mut path_to_id: HashMap<String, usize> = HashMap::with_capacity(4096);
-
-    // Pre-insert root node at index 0
-    nodes.push(FileNode {
-        id: 0,
-        parent_id: None,
-        name: display_name_for_path(root),
-        path: root_display.clone(),
-        size: 0,
-        is_dir: true,
-        file_count: 0,
-        modified_at: std::fs::metadata(root)
-            .ok()
-            .and_then(|m| system_time_to_unix_secs(m.modified().ok())),
-    });
-    depths.push(0);
-    parent_norms.push(None);
-    path_to_id.insert(root_norm.clone(), 0);
-
-    let mut files_scanned: u64 = 0;
-    let mut dirs_scanned: u64 = 1;
-    let mut bytes_scanned: u64 = 0;
-    let mut skipped_entries: u64 = 0;
-    type HeapFileEntry = (u64, String, String, Option<i64>);
-    let mut top_files_heap: BinaryHeap<Reverse<HeapFileEntry>> =
-        BinaryHeap::with_capacity(101);
-
-    let walker = WalkDir::new(root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(0));
-
-    for (iter_idx, entry_res) in walker.into_iter().enumerate() {
-        if iter_idx % 256 == 0 && cancel_flag.load(Ordering::Relaxed) {
-            return Err(AppError::ScanCancelled);
-        }
-
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => {
-                skipped_entries += 1;
-                continue;
-            }
+    let (tree, files_scanned, dirs_scanned, bytes_scanned, skipped_entries) = {
+        let counters = WalkCounters {
+            root_display: &root_norm_input,
+            started,
+            cancel_flag,
+            files_scanned: AtomicU64::new(0),
+            dirs_scanned: AtomicU64::new(1),
+            bytes_scanned: AtomicU64::new(0),
+            skipped_entries: AtomicU64::new(0),
+            last_emit: Mutex::new(started),
+            on_progress: Mutex::new(&mut on_progress),
         };
 
-        if entry.depth == 0 {
-            continue;
-        }
+        let tree = scan_dir_recursive(
+            &root_path,
+            root_name,
+            root_norm_input.clone(),
+            root_mtime,
+            0,
+            &counters,
+        )?;
 
-        let entry_path = entry.path();
-        let entry_display = strip_verbatim_prefix(&entry_path.to_string_lossy());
-        let entry_norm = normalize_windows_path(&entry_display);
-        if entry_norm.is_empty() || path_to_id.contains_key(&entry_norm) {
-            continue;
-        }
-
-        let parent_norm = normalize_windows_path(&entry.parent_path().to_string_lossy());
-        let is_dir = entry.file_type().is_dir();
-
-        let (file_size, modified_at) = match entry.metadata() {
-            Ok(meta) => {
-                let sz = if is_dir { 0 } else { meta.len() };
-                let mtime = system_time_to_unix_secs(meta.modified().ok());
-                (sz, mtime)
-            }
-            Err(_) => {
-                skipped_entries += 1;
-                (0, None)
-            }
-        };
-
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        if is_dir {
-            dirs_scanned += 1;
-        } else {
-            files_scanned += 1;
-            bytes_scanned = bytes_scanned.saturating_add(file_size);
-
-            if top_files_heap.len() < 100 {
-                top_files_heap.push(Reverse((
-                    file_size,
-                    entry_display.clone(),
-                    name.clone(),
-                    modified_at,
-                )));
-            } else if let Some(&Reverse((min_sz, _, _, _))) = top_files_heap.peek() {
-                if file_size > min_sz {
-                    top_files_heap.pop();
-                    top_files_heap.push(Reverse((
-                        file_size,
-                        entry_display.clone(),
-                        name.clone(),
-                        modified_at,
-                    )));
-                }
-            }
-        }
-
-        let parent_id = path_to_id.get(&parent_norm).copied();
-        let id = nodes.len();
-        path_to_id.insert(entry_norm, id);
-        nodes.push(FileNode {
-            id,
-            parent_id,
-            name,
-            path: entry_display.clone(),
-            size: file_size,
-            is_dir,
-            file_count: if is_dir { 0 } else { 1 },
-            modified_at,
-        });
-        depths.push(entry.depth);
-        parent_norms.push(Some(parent_norm));
-
-        if last_emit.elapsed().as_millis() >= 100 {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err(AppError::ScanCancelled);
-            }
-            on_progress(ScanProgress {
-                root_path: root_display.clone(),
-                files_scanned,
-                dirs_scanned,
-                bytes_scanned,
-                current_path: entry_display,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-            last_emit = Instant::now();
-        }
-    }
-
-    if cancel_flag.load(Ordering::Relaxed) {
-        return Err(AppError::ScanCancelled);
-    }
-
-    // Resolve any parent_id that might have been yielded out of order and build children map
-    let mut children_by_id: HashMap<usize, Vec<usize>> = HashMap::new();
-    for id in 1..nodes.len() {
-        if nodes[id].parent_id.is_none() {
-            if let Some(ref pnorm) = parent_norms[id] {
-                nodes[id].parent_id = path_to_id.get(pnorm).copied();
-            }
-        }
-        if let Some(pid) = nodes[id].parent_id {
-            children_by_id.entry(pid).or_default().push(id);
-        }
-    }
-
-    // Deterministic bottom-up rollup sorted by depth descending
-    let mut order: Vec<usize> = (1..nodes.len()).collect();
-    order.sort_unstable_by(|&a, &b| depths[b].cmp(&depths[a]));
-
-    for id in order {
-        if let Some(pid) = nodes[id].parent_id {
-            let child_size = nodes[id].size;
-            let child_files = nodes[id].file_count;
-            nodes[pid].size = nodes[pid].size.saturating_add(child_size);
-            nodes[pid].file_count = nodes[pid].file_count.saturating_add(child_files);
-        }
-    }
+        (
+            tree,
+            counters.files_scanned.load(Ordering::Relaxed),
+            counters.dirs_scanned.load(Ordering::Relaxed),
+            counters.bytes_scanned.load(Ordering::Relaxed),
+            counters.skipped_entries.load(Ordering::Relaxed),
+        )
+    };
 
     let duration_ms = started.elapsed().as_millis() as u64;
 
     on_progress(ScanProgress {
-        root_path: root_display.clone(),
+        root_path: root_norm_input.clone(),
         files_scanned,
         dirs_scanned,
         bytes_scanned,
-        current_path: root_display.clone(),
+        current_path: root_norm_input.clone(),
         elapsed_ms: duration_ms,
     });
 
-    // Extract Top 100 largest files sorted descending
-    let mut raw_largest: Vec<(u64, String, String, Option<i64>)> = top_files_heap
+    let total_nodes_est = (files_scanned + dirs_scanned).min(1_000_000) as usize;
+    let mut nodes: Vec<FileNode> = Vec::with_capacity(total_nodes_est);
+    let mut path_to_id: HashMap<String, usize> =
+        HashMap::with_capacity((dirs_scanned as usize).min(250_000));
+    let mut children_by_id: HashMap<usize, Vec<usize>> =
+        HashMap::with_capacity((dirs_scanned as usize).min(250_000));
+    let mut top_files_heap: BinaryHeap<Reverse<HeapFileEntry>> = BinaryHeap::with_capacity(101);
+
+    flatten_subtree(
+        tree,
+        None,
+        &mut nodes,
+        &mut path_to_id,
+        &mut children_by_id,
+        &mut top_files_heap,
+    );
+
+    let mut raw_largest: Vec<HeapFileEntry> = top_files_heap
         .into_iter()
         .map(|Reverse(tuple)| tuple)
         .collect();
@@ -388,18 +564,18 @@ where
         })
         .collect();
 
-    let total_bytes = nodes[0].size;
+    let total_bytes = nodes.first().map(|n| n.size).unwrap_or(0);
     let index = ScanIndex {
-        root_path: root_display.clone(),
+        root_path: root_norm_input.clone(),
         nodes,
         path_to_id,
         children_by_id,
     };
 
-    let root_listing = get_children(&index, &root_display)?;
+    let root_listing = get_children(&index, &root_norm_input)?;
 
     let summary = ScanSummary {
-        root_path: root_display,
+        root_path: root_norm_input,
         total_bytes,
         total_files: files_scanned,
         total_dirs: dirs_scanned,

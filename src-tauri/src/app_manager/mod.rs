@@ -217,9 +217,13 @@ struct RawAppxEntry {
 
 #[cfg(windows)]
 fn read_appx_packages() -> Vec<InstalledApp> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let ps_cmd = "Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable } | Select-Object Name, PackageFullName, Publisher, Version, InstallLocation | ConvertTo-Json -Compress";
     let Ok(output) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
         return Vec::new();
@@ -333,8 +337,43 @@ fn split_args_respecting_quotes(input: &str) -> Vec<String> {
     args
 }
 
+fn find_unquoted_metachar(input: &str) -> Option<&'static str> {
+    if input.contains('\r') {
+        return Some("\\r");
+    }
+    if input.contains('\n') {
+        return Some("\\n");
+    }
+    let mut in_quotes = false;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes {
+            match ch {
+                '&' => return Some("&"),
+                '|' => return Some("|"),
+                ';' => return Some(";"),
+                '`' => return Some("`"),
+                '>' => return Some(">"),
+                '<' => return Some("<"),
+                '$' if i + 1 < chars.len() && chars[i + 1] == '(' => return Some("$("),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parses a Windows `UninstallString` without invoking a shell.
-/// Rejects shell injection metacharacters and forces `msiexec` into interactive uninstall (`/X`).
+/// Rejects shell injection metacharacters outside quotes, expands `%ENV%` vars,
+/// and forces `msiexec` into interactive uninstall (`/X`).
 pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -343,19 +382,17 @@ pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppE
         ));
     }
 
-    for forbidden in ["&", "|", ";", "`", "$(", ">", "<", "\r", "\n"] {
-        if trimmed.contains(forbidden) {
-            return Err(AppError::SafetyViolation {
-                path: trimmed.to_string(),
-                reason: format!(
-                    "Uninstall command contains unsafe shell metacharacter '{}'",
-                    forbidden
-                ),
-            });
-        }
+    if let Some(forbidden) = find_unquoted_metachar(trimmed) {
+        return Err(AppError::SafetyViolation {
+            path: trimmed.to_string(),
+            reason: format!(
+                "Uninstall command contains unsafe shell metacharacter '{}'",
+                forbidden
+            ),
+        });
     }
 
-    let (executable, raw_args) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+    let (raw_exe, raw_args) = if let Some(after_quote) = trimmed.strip_prefix('"') {
         let Some(end_quote) = after_quote.find('"') else {
             return Err(AppError::InvalidInput(
                 "Malformed quoted executable in UninstallString".to_string(),
@@ -378,7 +415,9 @@ pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppE
             for idx in 1..tokens.len() {
                 if tokens[idx].to_ascii_lowercase().ends_with(".exe") {
                     let candidate = tokens[..=idx].join(" ");
-                    if Path::new(&candidate).exists() || tokens[0].contains('\\') {
+                    let expanded_candidate = crate::cleaner::expand_env_vars(&candidate)
+                        .unwrap_or_else(|| candidate.clone());
+                    if Path::new(&expanded_candidate).exists() || tokens[0].contains('\\') {
                         split_idx = idx + 1;
                     }
                     break;
@@ -389,6 +428,8 @@ pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppE
         let rest = tokens[split_idx..].to_vec();
         (exe, rest)
     };
+
+    let executable = crate::cleaner::expand_env_vars(&raw_exe).unwrap_or(raw_exe);
 
     if executable.trim().is_empty() {
         return Err(AppError::InvalidInput(
@@ -402,6 +443,13 @@ pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppE
         .unwrap_or_else(|| executable.to_ascii_lowercase());
 
     let is_msiexec = exe_file == "msiexec" || exe_file == "msiexec.exe";
+    let executable = if is_msiexec && !executable.contains('\\') && !executable.contains('/') {
+        std::env::var("SystemRoot")
+            .map(|sr| format!(r"{}\System32\msiexec.exe", sr.trim_end_matches('\\')))
+            .unwrap_or(executable)
+    } else {
+        executable
+    };
 
     let mut clean_args = Vec::with_capacity(raw_args.len());
     for arg in raw_args {
@@ -431,6 +479,90 @@ pub fn parse_uninstall_command(raw: &str) -> Result<ParsedUninstallCommand, AppE
         args: clean_args,
         is_msiexec,
     })
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str, params: Option<&str>) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let target_w = to_wide(target);
+    let params_w = params.filter(|p| !p.trim().is_empty()).map(to_wide);
+    let params_ptr = params_w
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(std::ptr::null());
+
+    let verb_open = to_wide("open");
+    // SAFETY: All wide string pointers are null-terminated and outlive the synchronous `ShellExecuteW` call.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_open.as_ptr(),
+            target_w.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+
+    if res > 32 {
+        return Ok(());
+    }
+
+    // Retry with UAC elevation prompt if Windows returned SE_ERR_ACCESSDENIED (5)
+    if res == 5 {
+        let verb_runas = to_wide("runas");
+        // SAFETY: All wide string pointers are null-terminated and outlive the synchronous `ShellExecuteW` call.
+        let elevated_res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_runas.as_ptr(),
+                target_w.as_ptr(),
+                params_ptr,
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if elevated_res > 32 {
+            return Ok(());
+        }
+        return Err(format!(
+            "ShellExecuteW('runas') failed with code {}",
+            elevated_res
+        ));
+    }
+
+    Err(format!("ShellExecuteW('open') failed with code {}", res))
+}
+
+#[cfg(windows)]
+pub fn open_windows_apps_settings() -> Result<(), AppError> {
+    shell_execute_open("ms-settings:appsfeatures", None).map_err(AppError::Io)
+}
+
+#[cfg(not(windows))]
+pub fn open_windows_apps_settings() -> Result<(), AppError> {
+    Err(AppError::InvalidInput(
+        "Windows Settings is only available on Windows".to_string(),
+    ))
+}
+
+fn format_shell_params(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.contains(char::is_whitespace) && !arg.starts_with('"') {
+                format!("\"{}\"", arg)
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn launch_app_uninstaller(
@@ -463,15 +595,26 @@ pub fn launch_app_uninstaller(
         }
     };
 
-    let launched_command = if parsed.args.is_empty() {
+    let params_str = format_shell_params(&parsed.args);
+    let launched_command = if params_str.is_empty() {
         format!("\"{}\"", parsed.executable)
     } else {
-        format!("\"{}\" {}", parsed.executable, parsed.args.join(" "))
+        format!("\"{}\" {}", parsed.executable, params_str)
     };
 
-    match Command::new(&parsed.executable).args(&parsed.args).spawn() {
-        Ok(child) => {
-            let pid = child.id();
+    #[cfg(windows)]
+    let launch_res: Result<Option<u32>, String> =
+        shell_execute_open(&parsed.executable, Some(&params_str)).map(|()| None);
+
+    #[cfg(not(windows))]
+    let launch_res: Result<Option<u32>, String> = Command::new(&parsed.executable)
+        .args(&parsed.args)
+        .spawn()
+        .map(|c| Some(c.id()))
+        .map_err(|e| e.to_string());
+
+    match launch_res {
+        Ok(pid) => {
             record_audit_event(
                 audit_log_path,
                 "launch_uninstaller",
@@ -484,10 +627,10 @@ pub fn launch_app_uninstaller(
             Ok(UninstallLaunchResult {
                 app_name: app_name.to_string(),
                 launched_command,
-                pid: Some(pid),
+                pid,
                 message: format!(
-                    "Launched interactive uninstaller for '{}' (PID {}). Follow the native wizard to complete removal.",
-                    app_name, pid
+                    "Launched interactive uninstaller for '{}'. Follow the native wizard to complete removal.",
+                    app_name
                 ),
             })
         }
@@ -741,6 +884,14 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn allows_ampersand_inside_quoted_uninstall_path() {
+        let parsed =
+            parse_uninstall_command(r#""C:\Program Files\A&B Tools\uninstall.exe" /S"#).unwrap();
+        assert_eq!(parsed.executable, r"C:\Program Files\A&B Tools\uninstall.exe");
+        assert_eq!(parsed.args, vec!["/S"]);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::analyzer::{
 };
 use crate::app_manager::{
     launch_app_uninstaller as run_launch_uninstaller, list_installed_apps as fetch_installed_apps,
+    open_windows_apps_settings as launch_windows_apps_settings,
     scan_app_leftovers as find_app_leftovers, InstalledApp, LeftoverCandidate,
     UninstallLaunchResult,
 };
@@ -146,8 +147,10 @@ pub fn get_cleanup_rules() -> Result<CleanupRulesFile, AppError> {
 #[tauri::command]
 pub async fn scan_smart_cleanup(
     search_roots: Option<Vec<String>>,
+    ignore_min_age: Option<bool>,
 ) -> Result<SmartScanResult, AppError> {
-    tauri::async_runtime::spawn_blocking(move || run_smart_cleanup(search_roots))
+    let bypass_age = ignore_min_age.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || run_smart_cleanup(search_roots, bypass_age))
         .await
         .map_err(|e| AppError::Internal(format!("Smart cleanup scan failed: {}", e)))?
 }
@@ -169,6 +172,11 @@ pub fn launch_app_uninstaller(
 ) -> Result<UninstallLaunchResult, AppError> {
     let audit_path = default_audit_log_path()?;
     run_launch_uninstaller(&app_name, &uninstall_string, confirmed_by_user, &audit_path)
+}
+
+#[tauri::command]
+pub fn open_windows_apps_settings() -> Result<(), AppError> {
+    launch_windows_apps_settings()
 }
 
 #[tauri::command]
@@ -286,12 +294,34 @@ pub fn cancel_duplicate_scan(
     Ok(())
 }
 
-#[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), AppError> {
-    let clean = crate::safety::guard::strip_verbatim_prefix(path.trim());
+pub fn normalize_explorer_target(raw: &str) -> Result<String, AppError> {
+    let mut clean = crate::safety::guard::strip_verbatim_prefix(raw.trim()).replace('/', r"\");
     if clean.is_empty() {
         return Err(AppError::InvalidInput("Path cannot be empty".to_string()));
     }
+    if clean.contains('"') {
+        return Err(AppError::SafetyViolation {
+            path: clean,
+            reason: "Path contains invalid quote character".to_string(),
+        });
+    }
+    if clean.len() == 2 && clean.as_bytes()[1] == b':' && clean.as_bytes()[0].is_ascii_alphabetic() {
+        clean.push('\\');
+    } else {
+        while clean.ends_with('\\') && !(clean.len() == 3 && clean.as_bytes()[1] == b':') {
+            clean.pop();
+        }
+    }
+    Ok(clean)
+}
+
+pub fn format_explorer_select_arg(clean_path: &str) -> String {
+    format!("/select,\"{}\"", clean_path)
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), AppError> {
+    let clean = normalize_explorer_target(&path)?;
     let target = std::path::Path::new(&clean);
     if !target.exists() {
         return Err(AppError::NotFound(clean));
@@ -299,11 +329,39 @@ pub fn reveal_in_explorer(path: String) -> Result<(), AppError> {
 
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", clean))
-            .spawn()
-            .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+        use std::os::windows::process::CommandExt;
+        let bytes = clean.as_bytes();
+        let is_drive_root =
+            bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+
+        if is_drive_root {
+            std::process::Command::new("explorer.exe")
+                .arg(&clean)
+                .spawn()
+                .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format_explorer_select_arg(&clean))
+                .spawn()
+                .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_explorer_select_arg_with_backslashes_and_quotes() {
+        let normalized =
+            normalize_explorer_target(r"\\?\C:/Users/Test Name/AppData/Local/cache/").unwrap();
+        assert_eq!(normalized, r"C:\Users\Test Name\AppData\Local\cache");
+        assert_eq!(
+            format_explorer_select_arg(&normalized),
+            r#"/select,"C:\Users\Test Name\AppData\Local\cache""#
+        );
+    }
 }

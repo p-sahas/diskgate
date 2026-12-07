@@ -1,15 +1,10 @@
-import { useMemo, useState } from "react";
-import {
-  ExternalLink,
-  FolderPlus,
-  Lock,
-  Play,
-  RefreshCw,
-  ShieldCheck,
-  Sparkles,
-  X,
-} from "lucide-react";
-import type { CleanupCandidate, SmartScanResult, StagedItem } from "../types/diskgate";
+import { useEffect, useMemo, useState } from "react";
+import { ExternalLink, X } from "lucide-react";
+import type {
+  CleanupCandidate,
+  SmartScanResult,
+  StagedItem,
+} from "../types/diskgate";
 import { formatBytes, formatNumber } from "../lib/format";
 import {
   extractErrorMessage,
@@ -24,22 +19,50 @@ interface SmartCleanupProps {
   onStageMany: (items: StagedItem[]) => void;
 }
 
+const STORAGE_KEY_ROOTS = "diskgate.smartCleanupRoots";
+
 export function SmartCleanup({
   stagedPaths,
   onToggleStage,
   onStageMany,
 }: SmartCleanupProps) {
-  const [searchRoots, setSearchRoots] = useState<string[]>([]);
+  const [searchRoots, setSearchRoots] = useState<string[]>(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY_ROOTS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.filter((s) => typeof s === "string");
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return [];
+  });
+  const [ignoreMinAge, setIgnoreMinAge] = useState<boolean>(true);
   const [scanning, setScanning] = useState(false);
   const [result, setResult] = useState<SmartScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [riskFilter, setRiskFilter] = useState<string>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY_ROOTS,
+        JSON.stringify(searchRoots)
+      );
+    } catch {
+      // Ignore storage error
+    }
+  }, [searchRoots]);
 
   const handleScan = async (rootsOverride?: string[]) => {
     setScanning(true);
     setError(null);
     try {
-      const res = await scanSmartCleanup(rootsOverride ?? searchRoots);
+      const res = await scanSmartCleanup(
+        rootsOverride ?? searchRoots,
+        ignoreMinAge
+      );
       setResult(res);
     } catch (err) {
       setError(extractErrorMessage(err));
@@ -51,7 +74,7 @@ export function SmartCleanup({
   const handleAddRoot = async () => {
     try {
       const picked = await pickFolderDialog(
-        "Select Project Root to Scan for Stale Caches"
+        "Select Project Folder to Scan for node_modules, venv, target"
       );
       if (picked && !searchRoots.includes(picked)) {
         setSearchRoots((prev) => [...prev, picked]);
@@ -61,11 +84,20 @@ export function SmartCleanup({
     }
   };
 
+  const handleReveal = async (targetPath: string) => {
+    setError(null);
+    try {
+      await revealInExplorer(targetPath);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    }
+  };
+
   const filteredCandidates = useMemo(() => {
     const list = result?.candidates ?? [];
-    if (riskFilter === "all") return list;
-    return list.filter((c) => c.risk.toLowerCase() === riskFilter);
-  }, [result, riskFilter]);
+    if (categoryFilter === "all") return list;
+    return list.filter((c) => c.category === categoryFilter);
+  }, [result, categoryFilter]);
 
   const stageAllSafe = () => {
     if (!result) return;
@@ -83,29 +115,6 @@ export function SmartCleanup({
     }
   };
 
-  const renderRiskBadge = (risk: string) => {
-    const r = risk.toLowerCase();
-    if (r === "safe") {
-      return (
-        <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
-          Safe
-        </span>
-      );
-    }
-    if (r === "review") {
-      return (
-        <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
-          Review
-        </span>
-      );
-    }
-    return (
-      <span className="rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-300 ring-1 ring-rose-500/30">
-        Caution
-      </span>
-    );
-  };
-
   const toStagedItem = (c: CleanupCandidate): StagedItem => ({
     path: c.path,
     name: `${c.rule_name}: ${c.path.split("\\").pop() ?? c.path}`,
@@ -114,57 +123,75 @@ export function SmartCleanup({
     source: `smart_cleanup:${c.rule_id}`,
   });
 
+  const categories = [
+    { id: "all", label: "All" },
+    { id: "dev_cache", label: "Packages & Caches" },
+    { id: "dev_bloat", label: "node_modules / venv / target" },
+    { id: "browser_cache", label: "Browsers" },
+    { id: "os_junk", label: "OS Temp" },
+    { id: "ml_cache", label: "ML Weights" },
+  ];
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-semibold tracking-tight text-zinc-100">
-            Smart Cleanup (Supervised)
-          </h2>
-          <p className="mt-0.5 text-sm text-zinc-400">
-            Read-only scan driven by{" "}
-            <span className="font-mono text-zinc-300">
-              rules/cleanup_rules.yaml
-            </span>
-            . Checked items move to the Review Queue first.
-          </p>
-        </div>
-
+    <div className="space-y-4">
+      {/* Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleAddRoot()}
-            disabled={scanning}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm font-medium text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <FolderPlus className="h-4 w-4 text-emerald-400" />
-            Add Dev Root
-          </button>
-
           <button
             type="button"
             onClick={() => void handleScan()}
             disabled={scanning}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+            className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-40"
           >
-            {scanning ? (
-              <RefreshCw className="h-4 w-4 animate-spin" />
-            ) : (
-              <Play className="h-4 w-4" />
-            )}
-            {scanning ? "Scanning Rules…" : "Scan Cleanup Targets"}
+            {scanning ? "Scanning…" : "Scan Packages & Caches"}
           </button>
+
+          <button
+            type="button"
+            onClick={() => void handleAddRoot()}
+            disabled={scanning}
+            className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+          >
+            + Add Project Folder
+          </button>
+
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-[#0b0b0d] px-2.5 py-1.5 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={ignoreMinAge}
+              onChange={(e) => setIgnoreMinAge(e.target.checked)}
+              className="h-3.5 w-3.5 accent-zinc-200"
+            />
+            Include recent (ignore min age)
+          </label>
         </div>
+
+        {result && (
+          <div className="flex items-center gap-4 text-xs text-zinc-400 tabular-nums">
+            <span>
+              Candidates{" "}
+              <strong className="font-mono font-medium text-zinc-100">
+                {result.candidates.length}
+              </strong>
+            </span>
+            <span>
+              Reclaimable{" "}
+              <strong className="font-mono font-medium text-zinc-100">
+                {formatBytes(result.total_reclaimable_bytes)}
+              </strong>
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Custom Search Roots */}
+      {/* Custom Project Roots */}
       {searchRoots.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
-          <span className="font-medium text-zinc-400">Custom Dev Roots:</span>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-zinc-500">Project roots:</span>
           {searchRoots.map((root) => (
             <span
               key={root}
-              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 font-mono text-zinc-200"
+              className="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300"
             >
               {root}
               <button
@@ -182,50 +209,27 @@ export function SmartCleanup({
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
           {error}
         </div>
       )}
 
-      {result && (
-        <>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
-              <div className="text-xs text-zinc-400">Rules Evaluated</div>
-              <div className="mt-1 text-2xl font-semibold text-zinc-100 tabular-nums">
-                {result.rules_evaluated}
-              </div>
-            </div>
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
-              <div className="text-xs text-zinc-400">Matching Candidates</div>
-              <div className="mt-1 text-2xl font-semibold text-zinc-100 tabular-nums">
-                {result.candidates.length}
-              </div>
-            </div>
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
-              <div className="text-xs text-zinc-400">
-                Total Reclaimable (Stageable)
-              </div>
-              <div className="mt-1 text-2xl font-semibold text-emerald-400 tabular-nums">
-                {formatBytes(result.total_reclaimable_bytes)}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-2.5">
-            <div className="flex items-center gap-1.5">
-              {["all", "safe", "review", "caution"].map((f) => (
+      {result ? (
+        <div className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#111113] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {categories.map((cat) => (
                 <button
-                  key={f}
+                  key={cat.id}
                   type="button"
-                  onClick={() => setRiskFilter(f)}
-                  className={`rounded-lg px-3 py-1 text-xs font-semibold capitalize transition-colors ${
-                    riskFilter === f
+                  onClick={() => setCategoryFilter(cat.id)}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                    categoryFilter === cat.id
                       ? "bg-zinc-800 text-zinc-100"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  {f}
+                  {cat.label}
                 </button>
               ))}
             </div>
@@ -233,117 +237,112 @@ export function SmartCleanup({
             <button
               type="button"
               onClick={stageAllSafe}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/20"
+              className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Stage All Safe Items to Review Queue
+              Stage All Safe
             </button>
           </div>
 
           {filteredCandidates.length > 0 ? (
-            <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-zinc-800/80 bg-zinc-950/60 text-xs font-medium text-zinc-400">
-                      <th className="w-10 px-3 py-2.5 text-center">Stage</th>
-                      <th className="px-3 py-2.5">Rule &amp; Path</th>
-                      <th className="w-24 px-3 py-2.5">Risk</th>
-                      <th className="w-28 px-3 py-2.5 text-right">Size</th>
-                      <th className="w-24 px-3 py-2.5 text-right">Files</th>
-                      <th className="w-24 px-3 py-2.5 text-right">Age</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/60">
-                    {filteredCandidates.map((c) => {
-                      const staged = stagedPaths.has(c.path);
-                      return (
-                        <tr
-                          key={c.path}
-                          className={`transition-colors hover:bg-zinc-800/40 ${
-                            staged ? "bg-amber-500/5" : ""
-                          }`}
-                        >
-                          <td className="px-3 py-2.5 text-center">
-                            {c.is_protected ? (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-zinc-800/90 bg-[#0b0b0d] text-[11px] font-medium text-zinc-500">
+                    <th className="w-9 px-3 py-2 text-center">Stage</th>
+                    <th className="px-3 py-2">Target</th>
+                    <th className="w-20 px-3 py-2">Risk</th>
+                    <th className="w-28 px-3 py-2 text-right">Size</th>
+                    <th className="w-20 px-3 py-2 text-right">Files</th>
+                    <th className="w-16 px-3 py-2 text-right">Age</th>
+                    <th className="w-14 px-3 py-2 text-right">Open</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/60">
+                  {filteredCandidates.map((c) => {
+                    const staged = stagedPaths.has(c.path);
+                    return (
+                      <tr
+                        key={c.path}
+                        className={`hover:bg-zinc-800/35 ${
+                          staged ? "bg-zinc-800/45" : ""
+                        }`}
+                      >
+                        <td className="px-3 py-1.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={staged}
+                            disabled={c.is_protected}
+                            title={
+                              c.is_protected
+                                ? c.protection_reason ?? "Protected"
+                                : "Add to Review Queue"
+                            }
+                            onChange={() => onToggleStage(toStagedItem(c))}
+                            className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
+                          />
+                        </td>
+                        <td className="max-w-xl px-3 py-1.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-zinc-100">
+                              {c.rule_name}
+                            </span>
+                            {c.is_protected && (
                               <span
-                                title={
-                                  c.protection_reason ?? "Protected by Safety Gate"
-                                }
-                                className="inline-flex justify-center text-rose-400"
+                                title={c.protection_reason ?? "Protected"}
+                                className="text-[11px] text-rose-400"
                               >
-                                <Lock className="h-4 w-4" />
+                                Protected
                               </span>
-                            ) : (
-                              <input
-                                type="checkbox"
-                                checked={staged}
-                                onChange={() => onToggleStage(toStagedItem(c))}
-                                className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
-                              />
                             )}
-                          </td>
-                          <td className="max-w-xl px-3 py-2.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-medium text-zinc-100">
-                                {c.rule_name}
-                              </span>
-                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-400">
-                                {c.category}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs text-zinc-300">
-                              <span className="truncate">{c.path}</span>
-                              <button
-                                type="button"
-                                title="Reveal in File Explorer"
-                                onClick={() => void revealInExplorer(c.path)}
-                                className="shrink-0 rounded p-0.5 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                              </button>
-                            </div>
-                            <div className="mt-0.5 text-[11px] text-zinc-500">
-                              {c.description}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5">{renderRiskBadge(c.risk)}</td>
-                          <td className="px-3 py-2.5 text-right font-mono text-xs font-semibold text-amber-300 tabular-nums">
-                            {formatBytes(c.size_bytes)}
-                          </td>
-                          <td className="px-3 py-2.5 text-right text-xs text-zinc-400 tabular-nums">
-                            {formatNumber(c.file_count)}
-                          </td>
-                          <td className="px-3 py-2.5 text-right text-xs text-zinc-400 tabular-nums">
-                            {c.age_days !== null ? `${c.age_days}d` : "—"}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-zinc-500">
+                            {c.path}
+                          </div>
+                        </td>
+                        <td className="px-3 py-1.5 text-xs capitalize text-zinc-300">
+                          {c.risk}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-200 tabular-nums">
+                          {formatBytes(c.size_bytes)}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-400 tabular-nums">
+                          {formatNumber(c.file_count)}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-500 tabular-nums">
+                          {c.age_days !== null ? `${c.age_days}d` : "—"}
+                        </td>
+                        <td className="px-3 py-1.5 text-right">
+                          <button
+                            type="button"
+                            title="Open in File Explorer"
+                            onClick={() => void handleReveal(c.path)}
+                            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 px-6 py-12 text-center text-sm text-zinc-400">
-              No cleanup candidates matched this filter.
+            <div className="px-6 py-10 text-center text-xs text-zinc-500">
+              No targets found in this category.
             </div>
           )}
-        </>
-      )}
-
-      {!result && !scanning && (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 px-6 py-16 text-center">
-          <Sparkles className="h-10 w-10 text-zinc-600" />
-          <h3 className="mt-3 text-base font-medium text-zinc-200">
-            Ready to scan declarative cleanup targets
-          </h3>
-          <p className="mt-1 max-w-md text-sm text-zinc-400">
-            Evaluates OS Temp, npm/pip caches, Hugging Face hub caches, and
-            stale <span className="font-mono">node_modules</span> /{" "}
-            <span className="font-mono">target</span> directories read-only.
-          </p>
         </div>
+      ) : (
+        !scanning && (
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-6 py-14 text-center text-xs text-zinc-500">
+            Click &ldquo;Scan Packages &amp; Caches&rdquo; to detect{" "}
+            <span className="font-mono text-zinc-400">
+              npm / pnpm / pip / uv / cargo / node_modules / .venv / venv / target
+            </span>{" "}
+            read-only.
+          </div>
+        )
       )}
     </div>
   );

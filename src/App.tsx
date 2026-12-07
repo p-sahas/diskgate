@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Recycle } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import { AppManager } from "./components/AppManager";
 import { AuditLog } from "./components/AuditLog";
 import { ConfirmationModal } from "./components/ConfirmationModal";
@@ -34,8 +34,31 @@ import type {
   StagedItem,
 } from "./types/diskgate";
 
+interface NavEntry {
+  tab: NavTab;
+  explorerPath?: string;
+}
+
+const TAB_LABELS: Record<NavTab, string> = {
+  overview: "Drives",
+  explorer: "Explorer",
+  cleanup: "Packages & Cache",
+  duplicates: "Duplicates",
+  apps: "Applications",
+  memory: "Memory",
+  queue: "Review Queue",
+  audit: "Audit Log",
+};
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>("overview");
+  const [navHistory, setNavHistory] = useState<NavEntry[]>([{ tab: "overview" }]);
+  const [navIndex, setNavIndex] = useState(0);
+  const navIndexRef = useRef(0);
+  navIndexRef.current = navIndex;
+
+  const activeEntry = navHistory[navIndex] ?? { tab: "overview" };
+  const activeTab = activeEntry.tab;
+
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [loadingDrives, setLoadingDrives] = useState(false);
 
@@ -65,6 +88,92 @@ export function App() {
   const stagedBytes = useMemo(
     () => stagedItems.reduce((acc, i) => acc + i.size, 0),
     [stagedItems]
+  );
+
+  const pushNav = useCallback((entry: NavEntry) => {
+    setNavHistory((prev) => {
+      const idx = navIndexRef.current;
+      const current = prev[idx];
+      if (
+        current &&
+        current.tab === entry.tab &&
+        current.explorerPath === entry.explorerPath
+      ) {
+        return prev;
+      }
+      const sliced = prev.slice(0, idx + 1);
+      const next = [...sliced, entry];
+      navIndexRef.current = next.length - 1;
+      setNavIndex(next.length - 1);
+      return next;
+    });
+  }, []);
+
+  const canGoBack = navIndex > 0;
+  const canGoForward = navIndex < navHistory.length - 1;
+
+  const goBack = useCallback(() => {
+    setNavIndex((idx) => {
+      if (idx <= 0) return idx;
+      const target = navHistory[idx - 1];
+      if (target?.tab === "explorer" && target.explorerPath) {
+        void getFolderChildren(target.explorerPath)
+          .then((listing) => setCurrentListing(listing))
+          .catch(() => {});
+      }
+      return idx - 1;
+    });
+  }, [navHistory]);
+
+  const goForward = useCallback(() => {
+    setNavIndex((idx) => {
+      if (idx >= navHistory.length - 1) return idx;
+      const target = navHistory[idx + 1];
+      if (target?.tab === "explorer" && target.explorerPath) {
+        void getFolderChildren(target.explorerPath)
+          .then((listing) => setCurrentListing(listing))
+          .catch(() => {});
+      }
+      return idx + 1;
+    });
+  }, [navHistory]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        goBack();
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        goBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [goBack, goForward]);
+
+  const selectTab = useCallback(
+    (tab: NavTab) => {
+      pushNav({
+        tab,
+        explorerPath:
+          tab === "explorer" ? currentListing?.current_path : undefined,
+      });
+    },
+    [pushNav, currentListing?.current_path]
   );
 
   const loadDrives = useCallback(async () => {
@@ -111,30 +220,34 @@ export function App() {
     };
   }, [loadDrives, loadAudit]);
 
-  const handleScanPath = useCallback(async (path: string) => {
-    setActiveTab("explorer");
-    setIsScanning(true);
-    setScanError(null);
-    setScanProgress({
-      root_path: path,
-      files_scanned: 0,
-      dirs_scanned: 0,
-      bytes_scanned: 0,
-      current_path: path,
-      elapsed_ms: 0,
-    });
+  const handleScanPath = useCallback(
+    async (path: string) => {
+      pushNav({ tab: "explorer", explorerPath: path });
+      setIsScanning(true);
+      setScanError(null);
+      setScanProgress({
+        root_path: path,
+        files_scanned: 0,
+        dirs_scanned: 0,
+        bytes_scanned: 0,
+        current_path: path,
+        elapsed_ms: 0,
+      });
 
-    try {
-      const summary = await startScan(path);
-      setScanSummary(summary);
-      const rootListing = await getFolderChildren(summary.root_path);
-      setCurrentListing(rootListing);
-    } catch (err) {
-      setScanError(extractErrorMessage(err));
-    } finally {
-      setIsScanning(false);
-    }
-  }, []);
+      try {
+        const summary = await startScan(path);
+        setScanSummary(summary);
+        const rootListing = await getFolderChildren(summary.root_path);
+        setCurrentListing(rootListing);
+        pushNav({ tab: "explorer", explorerPath: rootListing.current_path });
+      } catch (err) {
+        setScanError(extractErrorMessage(err));
+      } finally {
+        setIsScanning(false);
+      }
+    },
+    [pushNav]
+  );
 
   const handleCancelScan = useCallback(async () => {
     try {
@@ -155,14 +268,18 @@ export function App() {
     }
   }, [handleScanPath]);
 
-  const handleNavigateFolder = useCallback(async (path: string) => {
-    try {
-      const listing = await getFolderChildren(path);
-      setCurrentListing(listing);
-    } catch (err) {
-      setScanError(extractErrorMessage(err));
-    }
-  }, []);
+  const handleNavigateFolder = useCallback(
+    async (path: string) => {
+      try {
+        const listing = await getFolderChildren(path);
+        setCurrentListing(listing);
+        pushNav({ tab: "explorer", explorerPath: listing.current_path });
+      } catch (err) {
+        setScanError(extractErrorMessage(err));
+      }
+    },
+    [pushNav]
+  );
 
   const handleToggleStage = useCallback((item: StagedItem) => {
     setStagedItems((prev) => {
@@ -206,7 +323,7 @@ export function App() {
       setLastReport(report);
       setStagedItems([]);
       setConfirmOpen(false);
-      setActiveTab("queue");
+      selectTab("queue");
       await Promise.all([loadAudit(), loadDrives()]);
 
       if (scanSummary?.root_path) {
@@ -224,21 +341,80 @@ export function App() {
     } finally {
       setExecutingCleanup(false);
     }
-  }, [stagedItems, loadAudit, loadDrives, scanSummary]);
+  }, [stagedItems, selectTab, loadAudit, loadDrives, scanSummary]);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#0b0b0d] text-zinc-200">
       <Sidebar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={selectTab}
         stagedCount={stagedItems.length}
         stagedBytes={stagedBytes}
         isScanning={isScanning}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <main className="flex-1 overflow-y-auto p-6">
-          {activeTab === "overview" && (
+        {/* Top Navigation Bar with Back / Forward */}
+        <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-[#0b0b0d] px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={goBack}
+                disabled={!canGoBack}
+                title="Back (Alt+Left)"
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-25"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={goForward}
+                disabled={!canGoForward}
+                title="Forward (Alt+Right)"
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-25"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <span className="text-[13px] font-medium text-zinc-100">
+              {TAB_LABELS[activeTab]}
+            </span>
+
+            {activeTab === "explorer" && currentListing?.current_path && (
+              <span className="truncate font-mono text-xs text-zinc-500">
+                {currentListing.current_path}
+              </span>
+            )}
+          </div>
+
+          {stagedItems.length > 0 && activeTab !== "queue" && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => selectTab("queue")}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800 tabular-nums"
+              >
+                Queue: {stagedItems.length} ({formatBytes(stagedBytes)})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCleanupError(null);
+                  setConfirmOpen(true);
+                }}
+                className="rounded bg-zinc-100 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-white"
+              >
+                Confirm…
+              </button>
+            </div>
+          )}
+        </header>
+
+        {/* Keep-alive Tab Views so state & scan results persist across switches */}
+        <main className="flex-1 overflow-y-auto p-5">
+          <div className={activeTab === "overview" ? "block" : "hidden"}>
             <DriveOverview
               drives={drives}
               loadingDrives={loadingDrives}
@@ -247,9 +423,9 @@ export function App() {
               onScanPath={(path) => void handleScanPath(path)}
               onPickFolder={handlePickFolder}
             />
-          )}
+          </div>
 
-          {activeTab === "explorer" && (
+          <div className={activeTab === "explorer" ? "block" : "hidden"}>
             <StorageExplorer
               drives={drives}
               isScanning={isScanning}
@@ -264,38 +440,41 @@ export function App() {
               onNavigateFolder={(path) => void handleNavigateFolder(path)}
               onToggleStage={handleToggleStage}
             />
-          )}
+          </div>
 
-          {activeTab === "cleanup" && (
+          <div className={activeTab === "cleanup" ? "block" : "hidden"}>
             <SmartCleanup
               stagedPaths={stagedPaths}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
             />
-          )}
+          </div>
 
-          {activeTab === "duplicates" && (
+          <div className={activeTab === "duplicates" ? "block" : "hidden"}>
             <DuplicateFinder
               drives={drives}
               stagedPaths={stagedPaths}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
             />
-          )}
+          </div>
 
-          {activeTab === "apps" && (
+          <div className={activeTab === "apps" ? "block" : "hidden"}>
             <AppManager
               stagedPaths={stagedPaths}
               onToggleStage={handleToggleStage}
               onRefreshAudit={() => void loadAudit()}
             />
-          )}
+          </div>
 
-          {activeTab === "memory" && (
-            <MemoryManager onRefreshAudit={() => void loadAudit()} />
-          )}
+          <div className={activeTab === "memory" ? "block" : "hidden"}>
+            <MemoryManager
+              isActive={activeTab === "memory"}
+              onRefreshAudit={() => void loadAudit()}
+            />
+          </div>
 
-          {activeTab === "queue" && (
+          <div className={activeTab === "queue" ? "block" : "hidden"}>
             <ReviewQueue
               items={stagedItems}
               lastReport={lastReport}
@@ -307,54 +486,20 @@ export function App() {
               }}
               onGoToAuditLog={() => {
                 void loadAudit();
-                setActiveTab("audit");
+                selectTab("audit");
               }}
             />
-          )}
+          </div>
 
-          {activeTab === "audit" && (
+          <div className={activeTab === "audit" ? "block" : "hidden"}>
             <AuditLog
               entries={auditEntries}
               logPath={auditLogPath}
               loading={loadingAudit}
               onRefresh={() => void loadAudit()}
             />
-          )}
-        </main>
-
-        {/* Persistent Staging Bar */}
-        {stagedItems.length > 0 && activeTab !== "queue" && (
-          <div className="flex items-center justify-between border-t border-amber-500/30 bg-zinc-900/95 px-6 py-3">
-            <div className="flex items-center gap-3 text-sm">
-              <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-semibold text-amber-300 tabular-nums">
-                {stagedItems.length} staged
-              </span>
-              <span className="text-zinc-300 tabular-nums">
-                {formatBytes(stagedBytes)} queued for supervised review
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab("queue")}
-                className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-              >
-                Open Review Queue
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCleanupError(null);
-                  setConfirmOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
-              >
-                <Recycle className="h-3.5 w-3.5" />
-                Review &amp; Confirm…
-              </button>
-            </div>
           </div>
-        )}
+        </main>
       </div>
 
       <ConfirmationModal

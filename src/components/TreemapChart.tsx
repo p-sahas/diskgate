@@ -17,14 +17,14 @@ interface LayoutRect {
 }
 
 const TILE_COLORS = [
-  "#059669", // emerald-600
-  "#0284c7", // sky-600
-  "#d97706", // amber-600
-  "#7c3aed", // violet-600
-  "#0d9488", // teal-600
-  "#db2777", // pink-600
-  "#4f46e5", // indigo-600
-  "#ca8a04", // yellow-600
+  "#27272a",
+  "#3f3f46",
+  "#334155",
+  "#374151",
+  "#2e3440",
+  "#3b4252",
+  "#475569",
+  "#52525b",
 ];
 
 function computeSliceLayout(
@@ -37,13 +37,7 @@ function computeSliceLayout(
   if (total <= 0 || valid.length === 0) return [];
 
   const rects: LayoutRect[] = [];
-  let x = 0;
-  let y = 0;
-  let w = width;
-  let h = height;
-  let remainingTotal = total;
 
-  // Balanced recursive binary-like strip partitioning for clean aspect ratios
   const partition = (
     items: TreemapNode[],
     rx: number,
@@ -66,7 +60,6 @@ function computeSliceLayout(
       return;
     }
 
-    // Split items into two halves by size
     let halfSum = 0;
     let splitIdx = 1;
     const target = sum / 2;
@@ -91,11 +84,6 @@ function computeSliceLayout(
     }
   };
 
-  void x;
-  void y;
-  void w;
-  void h;
-  void remainingTotal;
   partition(valid, 0, 0, width, height, total, 0);
   return rects;
 }
@@ -103,7 +91,7 @@ function computeSliceLayout(
 export function TreemapChart({ nodes, onDrillDown }: TreemapChartProps) {
   const [hovered, setHovered] = useState<TreemapNode | null>(null);
   const width = 920;
-  const height = 340;
+  const height = 320;
 
   const rects = useMemo(
     () => computeSliceLayout(nodes, width, height),
@@ -112,33 +100,25 @@ export function TreemapChart({ nodes, onDrillDown }: TreemapChartProps) {
 
   if (rects.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/50 p-10 text-center text-xs text-zinc-500">
-        No sized items to visualize in this folder.
+      <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 p-8 text-center text-xs text-zinc-500">
+        No sized items in this folder.
       </div>
     );
   }
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2">
       <div className="flex items-center justify-between text-xs text-zinc-400">
-        <span>
-          Click any folder tile to drill down. Hover a tile for details.
+        <span>Click folder blocks to drill down.</span>
+        <span className="font-mono text-zinc-300 tabular-nums">
+          {hovered
+            ? `${hovered.name} · ${formatBytes(hovered.size)} (${hovered.percent.toFixed(1)}%)`
+            : `${rects.length} blocks`}
         </span>
-        {hovered ? (
-          <span className="font-mono text-zinc-200">
-            {hovered.name} · {formatBytes(hovered.size)} (
-            {hovered.percent.toFixed(1)}%)
-          </span>
-        ) : (
-          <span>Top {rects.length} blocks shown</span>
-        )}
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="h-auto w-full select-none"
-        >
+      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-[#0b0b0d]">
+        <svg viewBox={`0 0 ${width} ${height}`} className="h-auto w-full select-none">
           {rects.map((r) => {
             const pad = 2;
             const rw = Math.max(0, r.w - pad);
@@ -163,10 +143,10 @@ export function TreemapChart({ nodes, onDrillDown }: TreemapChartProps) {
                   y={r.y + pad / 2}
                   width={rw}
                   height={rh}
-                  rx={4}
+                  rx={3}
                   fill={r.color}
-                  fillOpacity={hovered?.path === r.node.path ? 0.92 : 0.72}
-                  stroke="#09090b"
+                  fillOpacity={hovered?.path === r.node.path ? 0.95 : 0.78}
+                  stroke="#0b0b0d"
                   strokeWidth={1}
                 />
                 {showLabel && (
@@ -175,7 +155,7 @@ export function TreemapChart({ nodes, onDrillDown }: TreemapChartProps) {
                     y={r.y + 18}
                     fill="#f4f4f5"
                     fontSize={11}
-                    fontWeight={600}
+                    fontWeight={500}
                   >
                     {r.node.name.length > Math.floor(rw / 7)
                       ? `${r.node.name.slice(0, Math.max(3, Math.floor(rw / 7) - 1))}…`
@@ -186,9 +166,8 @@ export function TreemapChart({ nodes, onDrillDown }: TreemapChartProps) {
                   <text
                     x={r.x + 8}
                     y={r.y + 34}
-                    fill="#e4e4e7"
+                    fill="#a1a1aa"
                     fontSize={10}
-                    opacity={0.85}
                   >
                     {formatBytes(r.node.size)} ({r.node.percent.toFixed(1)}%)
                   </text>
