@@ -16,11 +16,13 @@ import type {
   MemoryActionReport,
   MemorySnapshot,
   PathSafetyStatus,
+  RefreshFolderResult,
   ScanAnalytics,
   ScanProgress,
   ScanSummary,
   SmartScanResult,
   StandbyClearResult,
+  StartupItem,
   UninstallLaunchResult,
 } from "../types/diskgate";
 
@@ -50,6 +52,12 @@ export async function cancelScan(): Promise<void> {
 
 export async function getFolderChildren(path: string): Promise<FolderListing> {
   return invoke<FolderListing>("get_folder_children", { path });
+}
+
+export async function refreshScannedFolder(
+  path: string
+): Promise<RefreshFolderResult> {
+  return invoke<RefreshFolderResult>("refresh_scanned_folder", { path });
 }
 
 export async function previewPathSafety(path: string): Promise<PathSafetyStatus> {
@@ -159,6 +167,37 @@ export async function clearStandbyList(
   confirmedByUser: boolean
 ): Promise<StandbyClearResult> {
   return invoke<StandbyClearResult>("clear_standby_list", {
+    confirmedByUser,
+  });
+}
+
+// Startup Apps
+export async function listStartupItems(): Promise<StartupItem[]> {
+  return invoke<StartupItem[]>("list_startup_items");
+}
+
+export async function setStartupItemEnabled(
+  name: string,
+  scope: string,
+  enabled: boolean,
+  confirmedByUser: boolean
+): Promise<string> {
+  return invoke<string>("set_startup_item_enabled", {
+    name,
+    scope,
+    enabled,
+    confirmedByUser,
+  });
+}
+
+export async function removeStartupRegistryEntry(
+  name: string,
+  scope: string,
+  confirmedByUser: boolean
+): Promise<string> {
+  return invoke<string>("remove_startup_registry_entry", {
+    name,
+    scope,
     confirmedByUser,
   });
 }

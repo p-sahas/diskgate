@@ -39,6 +39,7 @@ export function Sidebar({
       heading: "System",
       items: [
         { id: "apps", label: "Applications" },
+        { id: "startup", label: "Startup" },
         { id: "memory", label: "Memory" },
       ],
     },

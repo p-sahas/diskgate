@@ -14,6 +14,9 @@ const SUCCESS_STATUSES = new Set([
   "permanently_deleted",
   "scheduled_delete_on_reboot",
   "removed_stale_registry",
+  "startup_enabled",
+  "startup_disabled",
+  "removed_startup_entry",
   "trimmed_working_set",
   "terminated",
   "cleared_standby_list",
@@ -30,6 +33,12 @@ function formatStatusLabel(status: string): string {
       return "Delete on Reboot";
     case "removed_stale_registry":
       return "Removed Stale Entry";
+    case "startup_enabled":
+      return "Enabled Startup";
+    case "startup_disabled":
+      return "Disabled Startup";
+    case "removed_startup_entry":
+      return "Removed Startup Entry";
     case "trimmed_working_set":
       return "Trimmed RAM";
     case "terminated":
@@ -97,6 +106,14 @@ export function AuditLog({
       if (
         categoryFilter === "apps" &&
         !["launch_uninstaller", "remove_stale_registry"].includes(entry.action)
+      ) {
+        return false;
+      }
+      if (
+        categoryFilter === "startup" &&
+        !["startup_enable", "startup_disable", "remove_startup_entry"].includes(
+          entry.action
+        )
       ) {
         return false;
       }
@@ -181,6 +198,7 @@ export function AuditLog({
             <option value="cleanup">File Cleanup</option>
             <option value="memory">Memory</option>
             <option value="apps">Uninstaller</option>
+            <option value="startup">Startup</option>
           </select>
 
           <select

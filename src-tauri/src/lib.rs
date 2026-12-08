@@ -6,6 +6,7 @@ pub mod error;
 pub mod memory;
 pub mod safety;
 pub mod scanner;
+pub mod startup;
 
 use analyzer::DuplicateScannerState;
 use scanner::ScannerState;
@@ -21,6 +22,7 @@ pub fn run() {
             commands::start_scan,
             commands::cancel_scan,
             commands::get_folder_children,
+            commands::refresh_scanned_folder,
             commands::preview_path_safety,
             commands::execute_cleanup_plan,
             commands::get_audit_log,
@@ -36,6 +38,9 @@ pub fn run() {
             commands::trim_working_sets,
             commands::terminate_processes,
             commands::clear_standby_list,
+            commands::list_startup_items,
+            commands::set_startup_item_enabled,
+            commands::remove_startup_registry_entry,
             commands::get_scan_analytics,
             commands::find_duplicates,
             commands::cancel_duplicate_scan,

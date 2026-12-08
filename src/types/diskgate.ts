@@ -4,6 +4,7 @@ export type NavTab =
   | "cleanup"
   | "duplicates"
   | "apps"
+  | "startup"
   | "memory"
   | "queue"
   | "audit";
@@ -75,6 +76,26 @@ export interface FolderListing {
   total_size: number;
   breadcrumbs: BreadcrumbItem[];
   entries: FolderEntry[];
+}
+
+export interface RefreshFolderResult {
+  summary: ScanSummary;
+  listing: FolderListing;
+}
+
+export interface StartupItem {
+  id: string;
+  name: string;
+  command: string;
+  scope: string;
+  location: string;
+  file_path: string | null;
+  enabled: boolean;
+  is_missing_on_disk: boolean;
+  is_protected: boolean;
+  protection_reason: string | null;
+  can_toggle: boolean;
+  can_remove_registry: boolean;
 }
 
 export interface PathSafetyStatus {

@@ -101,6 +101,12 @@ pub struct FolderListing {
     pub entries: Vec<FolderEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshFolderResult {
+    pub summary: ScanSummary,
+    pub listing: FolderListing,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanIndex {
     pub root_path: String,
@@ -360,53 +366,39 @@ fn scan_dir_recursive<F: FnMut(ScanProgress) + Send>(
 
 type HeapFileEntry = (u64, String, String, Option<i64>);
 
-fn flatten_subtree(
-    tree: ScannedSubtree,
-    parent_id: Option<usize>,
+fn push_top_file(top_files_heap: &mut BinaryHeap<Reverse<HeapFileEntry>>, entry: HeapFileEntry) {
+    if top_files_heap.len() < 100 {
+        top_files_heap.push(Reverse(entry));
+    } else if let Some(&Reverse((min_sz, _, _, _))) = top_files_heap.peek() {
+        if entry.0 > min_sz {
+            top_files_heap.pop();
+            top_files_heap.push(Reverse(entry));
+        }
+    }
+}
+
+fn flatten_children_into(
+    files: Vec<ScannedFile>,
+    subdirs: Vec<ScannedSubtree>,
+    dir_id: usize,
     nodes: &mut Vec<FileNode>,
     path_to_id: &mut HashMap<String, usize>,
     children_by_id: &mut HashMap<usize, Vec<usize>>,
-    top_files_heap: &mut BinaryHeap<Reverse<HeapFileEntry>>,
+    top_files_heap: &mut Option<&mut BinaryHeap<Reverse<HeapFileEntry>>>,
 ) {
-    let dir_id = nodes.len();
-    let dir_norm = normalize_windows_path(&tree.path);
-    path_to_id.insert(dir_norm, dir_id);
+    let mut direct_children = Vec::with_capacity(files.len() + subdirs.len());
 
-    nodes.push(FileNode {
-        id: dir_id,
-        parent_id,
-        name: tree.name,
-        path: tree.path,
-        size: tree.total_size,
-        is_dir: true,
-        file_count: tree.total_files,
-        modified_at: tree.modified_at,
-    });
-
-    if let Some(pid) = parent_id {
-        children_by_id.entry(pid).or_default().push(dir_id);
-    }
-
-    let mut direct_children = Vec::with_capacity(tree.files.len() + tree.subdirs.len());
-
-    for file in tree.files {
-        if top_files_heap.len() < 100 {
-            top_files_heap.push(Reverse((
-                file.size,
-                file.path.clone(),
-                file.name.clone(),
-                file.modified_at,
-            )));
-        } else if let Some(&Reverse((min_sz, _, _, _))) = top_files_heap.peek() {
-            if file.size > min_sz {
-                top_files_heap.pop();
-                top_files_heap.push(Reverse((
+    for file in files {
+        if let Some(heap) = top_files_heap.as_deref_mut() {
+            push_top_file(
+                heap,
+                (
                     file.size,
                     file.path.clone(),
                     file.name.clone(),
                     file.modified_at,
-                )));
-            }
+                ),
+            );
         }
 
         let fid = nodes.len();
@@ -430,7 +422,7 @@ fn flatten_subtree(
             .extend(direct_children);
     }
 
-    for sub in tree.subdirs {
+    for sub in subdirs {
         flatten_subtree(
             sub,
             Some(dir_id),
@@ -440,6 +432,44 @@ fn flatten_subtree(
             top_files_heap,
         );
     }
+}
+
+fn flatten_subtree(
+    tree: ScannedSubtree,
+    parent_id: Option<usize>,
+    nodes: &mut Vec<FileNode>,
+    path_to_id: &mut HashMap<String, usize>,
+    children_by_id: &mut HashMap<usize, Vec<usize>>,
+    top_files_heap: &mut Option<&mut BinaryHeap<Reverse<HeapFileEntry>>>,
+) {
+    let dir_id = nodes.len();
+    let dir_norm = normalize_windows_path(&tree.path);
+    path_to_id.insert(dir_norm, dir_id);
+
+    nodes.push(FileNode {
+        id: dir_id,
+        parent_id,
+        name: tree.name,
+        path: tree.path,
+        size: tree.total_size,
+        is_dir: true,
+        file_count: tree.total_files,
+        modified_at: tree.modified_at,
+    });
+
+    if let Some(pid) = parent_id {
+        children_by_id.entry(pid).or_default().push(dir_id);
+    }
+
+    flatten_children_into(
+        tree.files,
+        tree.subdirs,
+        dir_id,
+        nodes,
+        path_to_id,
+        children_by_id,
+        top_files_heap,
+    );
 }
 
 pub fn scan_directory<F>(
@@ -518,6 +548,7 @@ where
     let mut children_by_id: HashMap<usize, Vec<usize>> =
         HashMap::with_capacity((dirs_scanned as usize).min(250_000));
     let mut top_files_heap: BinaryHeap<Reverse<HeapFileEntry>> = BinaryHeap::with_capacity(101);
+    let mut heap_opt = Some(&mut top_files_heap);
 
     flatten_subtree(
         tree,
@@ -525,7 +556,7 @@ where
         &mut nodes,
         &mut path_to_id,
         &mut children_by_id,
-        &mut top_files_heap,
+        &mut heap_opt,
     );
 
     let mut raw_largest: Vec<HeapFileEntry> = top_files_heap
@@ -649,6 +680,192 @@ pub fn get_children(index: &ScanIndex, target_path: &str) -> Result<FolderListin
     })
 }
 
+fn apply_signed_delta(base: u64, delta: i128) -> u64 {
+    if delta >= 0 {
+        base.saturating_add(delta as u64)
+    } else {
+        base.saturating_sub((-delta) as u64)
+    }
+}
+
+/// Rescans a single indexed directory (or its closest existing ancestor within `index`)
+/// and propagates size/file-count deltas up to the scan root.
+pub fn refresh_subtree(
+    index: &mut ScanIndex,
+    target_path: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<RefreshFolderResult, AppError> {
+    let started = Instant::now();
+    let mut candidate = PathBuf::from(normalize_display_path(Path::new(target_path)));
+
+    let (target_id, resolved_display) = loop {
+        let norm = normalize_windows_path(&candidate.to_string_lossy());
+        if candidate.is_dir() {
+            if let Some(&id) = index.path_to_id.get(&norm) {
+                break (id, normalize_display_path(&candidate));
+            }
+        }
+        let Some(parent) = candidate.parent() else {
+            let root_norm = normalize_windows_path(&index.root_path);
+            let &root_id = index
+                .path_to_id
+                .get(&root_norm)
+                .ok_or_else(|| AppError::NotFound("Scan root not found in index".to_string()))?;
+            if !Path::new(&index.root_path).is_dir() {
+                return Err(AppError::NotFound(index.root_path.clone()));
+            }
+            break (root_id, index.root_path.clone());
+        };
+        candidate = parent.to_path_buf();
+    };
+
+    let target_dir = PathBuf::from(&resolved_display);
+    let target_mtime = system_time_to_unix_secs(
+        fs::metadata(&target_dir)
+            .ok()
+            .and_then(|m| m.modified().ok()),
+    );
+    let target_name = index.nodes[target_id].name.clone();
+
+    let (new_tree, skipped_entries) = {
+        let mut noop = |_p: ScanProgress| {};
+        let counters = WalkCounters {
+            root_display: &resolved_display,
+            started,
+            cancel_flag,
+            files_scanned: AtomicU64::new(0),
+            dirs_scanned: AtomicU64::new(1),
+            bytes_scanned: AtomicU64::new(0),
+            skipped_entries: AtomicU64::new(0),
+            last_emit: Mutex::new(started),
+            on_progress: Mutex::new(&mut noop),
+        };
+        let tree = scan_dir_recursive(
+            &target_dir,
+            target_name,
+            resolved_display.clone(),
+            target_mtime,
+            0,
+            &counters,
+        )?;
+        (tree, counters.skipped_entries.load(Ordering::Relaxed))
+    };
+
+    // Tombstone old descendants of `target_id` so stale entries cannot linger in searches or analytics
+    let mut stack = index.children_by_id.remove(&target_id).unwrap_or_default();
+    while let Some(desc_id) = stack.pop() {
+        if let Some(sub_children) = index.children_by_id.remove(&desc_id) {
+            stack.extend(sub_children);
+        }
+        let old_norm = normalize_windows_path(&index.nodes[desc_id].path);
+        if !old_norm.is_empty() {
+            index.path_to_id.remove(&old_norm);
+        }
+        let node = &mut index.nodes[desc_id];
+        node.parent_id = None;
+        node.is_dir = true;
+        node.size = 0;
+        node.file_count = 0;
+        node.path.clear();
+        node.name.clear();
+    }
+
+    let old_size = index.nodes[target_id].size;
+    let old_files = index.nodes[target_id].file_count;
+
+    index.nodes[target_id].size = new_tree.total_size;
+    index.nodes[target_id].file_count = new_tree.total_files;
+    index.nodes[target_id].modified_at = new_tree.modified_at;
+
+    let mut no_heap: Option<&mut BinaryHeap<Reverse<HeapFileEntry>>> = None;
+    flatten_children_into(
+        new_tree.files,
+        new_tree.subdirs,
+        target_id,
+        &mut index.nodes,
+        &mut index.path_to_id,
+        &mut index.children_by_id,
+        &mut no_heap,
+    );
+
+    let size_delta = new_tree.total_size as i128 - old_size as i128;
+    let files_delta = new_tree.total_files as i128 - old_files as i128;
+    let mut ancestor_cursor = index.nodes[target_id].parent_id;
+    while let Some(aid) = ancestor_cursor {
+        let anc = &mut index.nodes[aid];
+        anc.size = apply_signed_delta(anc.size, size_delta);
+        anc.file_count = apply_signed_delta(anc.file_count, files_delta);
+        ancestor_cursor = anc.parent_id;
+    }
+
+    let mut top_files_heap: BinaryHeap<Reverse<HeapFileEntry>> = BinaryHeap::with_capacity(101);
+    let mut total_dirs = 0u64;
+    for node in &index.nodes {
+        if node.path.is_empty() {
+            continue;
+        }
+        if node.is_dir {
+            total_dirs = total_dirs.saturating_add(1);
+        } else {
+            push_top_file(
+                &mut top_files_heap,
+                (
+                    node.size,
+                    node.path.clone(),
+                    node.name.clone(),
+                    node.modified_at,
+                ),
+            );
+        }
+    }
+
+    let mut raw_largest: Vec<HeapFileEntry> = top_files_heap
+        .into_iter()
+        .map(|Reverse(tuple)| tuple)
+        .collect();
+    raw_largest.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let largest_files: Vec<LargestFileEntry> = raw_largest
+        .into_iter()
+        .map(|(size, path, name, modified_at)| {
+            let safety = preview_path_status(Path::new(&path));
+            LargestFileEntry {
+                name,
+                path,
+                size,
+                modified_at,
+                is_protected: !safety.allowed && !safety.is_git_repo,
+                is_git_repo: safety.is_git_repo,
+                protection_reason: safety.reason,
+            }
+        })
+        .collect();
+
+    let root_listing = get_children(index, &index.root_path)?;
+    let current_listing = get_children(index, &resolved_display)?;
+    let (total_bytes, total_files) = index
+        .nodes
+        .first()
+        .map(|r| (r.size, r.file_count))
+        .unwrap_or((0, 0));
+
+    let summary = ScanSummary {
+        root_path: index.root_path.clone(),
+        total_bytes,
+        total_files,
+        total_dirs,
+        skipped_entries,
+        duration_ms: started.elapsed().as_millis() as u64,
+        top_level_entries: root_listing.entries,
+        largest_files,
+    };
+
+    Ok(RefreshFolderResult {
+        summary,
+        listing: current_listing,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +929,39 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let res = scan_directory(tmp.path(), &cancel, |_| {});
         assert!(matches!(res, Err(AppError::ScanCancelled)));
+    }
+
+    #[test]
+    fn refreshes_single_subtree_and_rolls_up_deltas() {
+        let tmp = TempDir::new().unwrap();
+        let sub_a = tmp.path().join("alpha");
+        let deep = sub_a.join("deep");
+        let sub_b = tmp.path().join("beta");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+
+        let deep_file = deep.join("deep.bin");
+        fs::write(tmp.path().join("root.bin"), vec![0u8; 100]).unwrap();
+        fs::write(sub_a.join("a1.bin"), vec![1u8; 300]).unwrap();
+        fs::write(&deep_file, vec![2u8; 700]).unwrap();
+        fs::write(sub_b.join("b1.bin"), vec![3u8; 250]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (summary, mut index) = scan_directory(tmp.path(), &cancel, |_| {}).unwrap();
+        assert_eq!(summary.total_bytes, 1350);
+        assert_eq!(summary.total_files, 4);
+
+        // Delete 700-byte file and refresh only `alpha`
+        fs::remove_file(&deep_file).unwrap();
+        let refreshed =
+            refresh_subtree(&mut index, &sub_a.to_string_lossy(), &cancel).unwrap();
+
+        assert_eq!(refreshed.listing.total_size, 300);
+        assert_eq!(refreshed.summary.total_bytes, 650);
+        assert_eq!(refreshed.summary.total_files, 3);
+        assert_eq!(
+            refreshed.summary.largest_files.iter().map(|f| f.size).collect::<Vec<_>>(),
+            vec![300, 250, 100]
+        );
     }
 }

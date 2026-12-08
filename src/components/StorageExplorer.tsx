@@ -43,6 +43,7 @@ interface StorageExplorerProps {
   stagedPaths: Set<string>;
   stagedCount: number;
   onScanPath: (path: string) => void;
+  onRefreshFolder: (path: string) => void;
   onCancelScan: () => void;
   onPickFolder: () => Promise<void>;
   onNavigateFolder: (path: string) => void;
@@ -61,6 +62,7 @@ export function StorageExplorer({
   stagedPaths,
   stagedCount,
   onScanPath,
+  onRefreshFolder,
   onCancelScan,
   onPickFolder,
   onNavigateFolder,
@@ -227,13 +229,24 @@ export function StorageExplorer({
           </button>
 
           {!isScanning && scanSummary?.root_path && (
-            <button
-              type="button"
-              onClick={() => onScanPath(scanSummary.root_path)}
-              className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-            >
-              Rescan
-            </button>
+            <>
+              {currentListing?.current_path && (
+                <button
+                  type="button"
+                  onClick={() => onRefreshFolder(currentListing.current_path)}
+                  className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                >
+                  Refresh Folder
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onScanPath(scanSummary.root_path)}
+                className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                Rescan All
+              </button>
+            </>
           )}
 
           <button

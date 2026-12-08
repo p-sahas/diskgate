@@ -24,7 +24,13 @@ use crate::safety::executor::{
 };
 use crate::safety::guard::{preview_path_status, PathSafetyStatus};
 use crate::scanner::{
-    get_children, list_drives, scan_directory, DriveInfo, FolderListing, ScanSummary, ScannerState,
+    get_children, list_drives, refresh_subtree, scan_directory, DriveInfo, FolderListing,
+    RefreshFolderResult, ScanSummary, ScannerState,
+};
+use crate::startup::{
+    list_startup_items as fetch_startup_items,
+    remove_startup_registry_entry as run_remove_startup_registry_entry,
+    set_startup_item_enabled as run_set_startup_item_enabled, StartupItem,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +119,37 @@ pub fn get_folder_children(
         .ok_or_else(|| AppError::NotFound("No scan results available. Run a scan first.".to_string()))?;
 
     get_children(index, &path)
+}
+
+#[tauri::command]
+pub async fn refresh_scanned_folder(
+    state: tauri::State<'_, ScannerState>,
+    path: String,
+) -> Result<RefreshFolderResult, AppError> {
+    if path.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "Refresh path cannot be empty".to_string(),
+        ));
+    }
+    if state.is_scanning.load(Ordering::SeqCst) {
+        return Err(AppError::ScanInProgress);
+    }
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let last_index = Arc::clone(&state.last_index);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = last_index
+            .write()
+            .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+        let index = guard.as_mut().ok_or_else(|| {
+            AppError::NotFound("No scan results available. Run a scan first.".to_string())
+        })?;
+        refresh_subtree(index, &path, &cancel_flag)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Folder refresh task failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -245,6 +282,36 @@ pub fn terminate_processes(
 pub fn clear_standby_list(confirmed_by_user: bool) -> Result<StandbyClearResult, AppError> {
     let audit_path = default_audit_log_path()?;
     run_clear_standby_list(confirmed_by_user, &audit_path)
+}
+
+// --- Startup Apps Manager ---
+
+#[tauri::command]
+pub async fn list_startup_items() -> Result<Vec<StartupItem>, AppError> {
+    tauri::async_runtime::spawn_blocking(fetch_startup_items)
+        .await
+        .map_err(|e| AppError::Internal(format!("Startup scan failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn set_startup_item_enabled(
+    name: String,
+    scope: String,
+    enabled: bool,
+    confirmed_by_user: bool,
+) -> Result<String, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_set_startup_item_enabled(&name, &scope, enabled, confirmed_by_user, &audit_path)
+}
+
+#[tauri::command]
+pub fn remove_startup_registry_entry(
+    name: String,
+    scope: String,
+    confirmed_by_user: bool,
+) -> Result<String, AppError> {
+    let audit_path = default_audit_log_path()?;
+    run_remove_startup_registry_entry(&name, &scope, confirmed_by_user, &audit_path)
 }
 
 // --- Phase 5: Analytics & Two-Pass blake3 Duplicate Finder ---

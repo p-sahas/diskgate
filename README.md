@@ -2,62 +2,66 @@
 
 > Inspect everything. Delete nothing without your sign-off.
 
-**DiskGate** is an open-source, Windows-first disk analyzer, developer-cache cleaner, and application manager built with **Tauri v2**, **Rust**, and **React**.
+**DiskGate** is an open-source, Windows-first disk analyzer, developer-cache cleaner, startup/application manager, and RAM utility built with **Tauri v2**, **Rust**, and **React**.
 
-Unlike automated "PC optimizer" tools, DiskGate enforces a strict human-in-the-loop workflow:
+Every destructive operation follows a strict human-in-the-loop pipeline:
 
 ```text
-Scan (Read-Only) → Stage (Review Queue) → Confirm (Explicit Modal) → Execute (Recycle Bin) → Audit Log
+Scan (Read-Only) -> Stage (Review Queue) -> Confirm (Explicit Modal) -> Execute & Audit (JSONL)
 ```
 
 ## Key Features
-- **Fast Parallel Disk Scanner:** Multithreaded Rust filesystem traversal with live progress streaming and cancellation.
-- **Storage Explorer:** Drill down into folders, inspect size rollups, and locate the Top 100 largest files on any drive.
-- **Declarative Smart Cleanup:** YAML-driven rules (`rules/cleanup_rules.yaml`) targeting OS temp files and heavy developer/ML caches (`node_modules`, Rust `target/`, `pip`, `npm`, Hugging Face hub cache) with explicit risk badges (`Safe`, `Review`, `Caution`).
-- **Supervised App Manager:** Inspect installed Win32 and MSIX/AppX applications, launch native interactive uninstallers under your supervision, and review leftover directories before removal.
-- **Supervised Memory (RAM) Manager:** Live physical RAM and swap telemetry with a grouped process monitor, safe Win32 working-set trimming (`EmptyWorkingSet`), supervised process termination protected by a hardcoded critical-process denylist, and optional Administrator-only Standby List clearing—every action explicitly confirmed and logged.
-- **Hardcoded Safety Gate:** Every deletion passes through a non-bypassable Rust path guard blocking drive roots, critical Windows directories, user root folders, and `.git` repositories. Defaults to moving items to the OS Recycle Bin and records every action in a local JSONL audit log.
+- **Fast Parallel Disk Scanner & Single-Folder Refresh:** Multithreaded Rust traversal with live progress streaming, cancellation, and fast subtree re-indexing (`Refresh Folder`) that rolls deltas up to the scan root without rescanning the full drive.
+- **Storage Explorer:** Drill down with browser-style Back/Forward navigation, inspect size rollups and Top 100 largest files, view Treemap & Extension/Age analytics, reveal any item in File Explorer, and stage or delete items directly through the confirmation modal.
+- **Declarative Smart Cleanup:** YAML-driven rules (`rules/cleanup_rules.yaml`) targeting OS temp folders, browser caches, ML model caches, and developer packages/artifacts (`npm`, `pnpm`, `pip`, `uv`, `cargo`, `node_modules`, `.venv`, `venv`, `target`) with explicit risk levels (`Safe`, `Review`, `Caution`).
+- **Two-Pass Duplicate Finder:** Exact file-size + partial/full `blake3` hashing to find byte-identical files and stage extra copies safely.
+- **Supervised App Manager:** Inspect Win32 and MSIX/AppX applications, detect entries missing from disk (stale entries) with focus auto-refresh, launch native interactive uninstallers, remove stale Uninstall registry entries with confirmation, and scan leftover `AppData`/`ProgramData` directories.
+- **Supervised Startup Manager:** View Windows `Run` registry keys (`HKCU` / `HKLM`) and Startup folders, detect missing targets, toggle enable/disable state via `StartupApproved`, and remove stale startup entries with explicit confirmation.
+- **Supervised Memory (RAM) Manager:** Live physical RAM and swap telemetry, grouped process monitor, safe Win32 working-set trimming (`EmptyWorkingSet`), supervised process termination with a critical-process denylist, and optional Administrator-only Standby List clearing.
+- **Hardcoded Safety Gate & Opt-In Force Delete:**
+  - Defaults strictly to moving files to the OS Recycle Bin (`trash`).
+  - Opt-in **Force Delete (Permanent)** mode clears read-only/hidden/system attributes (`SetFileAttributesW`) and optionally schedules locked-file deletion on reboot (`MoveFileExW`), gated behind typing `DELETE` and a secondary checkbox.
+  - Non-bypassable denylist blocks drive roots, critical Windows directories, user profile/shell roots, and unsafe symlinks/junctions (while supporting OneDrive placeholder folders), plus a high-friction confirmation override for `.git` repositories.
+  - Every executed and blocked action is recorded in a local JSONL audit log with CSV and JSON export.
 
 ## Tech Stack
 - **Desktop Runtime:** Tauri v2
-- **Backend:** Rust (`jwalk`, `rayon`, `trash`, `sysinfo`, `serde_yaml`, `thiserror`)
+- **Backend:** Rust (`rayon`, `jwalk`, `trash`, `sysinfo`, `blake3`, `winreg`, `windows-sys`, `serde_yaml`, `thiserror`)
 - **Frontend:** React, TypeScript (strict), Vite, Tailwind CSS
 
 ## Development Setup
 
 ### Prerequisites
-- [Rust](https://rustup.rs/) (stable toolchain)
+- [Rust](https://rustup.rs/) (stable MSVC toolchain)
+- Visual Studio 2022 Build Tools (Desktop development with C++)
 - [Node.js](https://nodejs.org/) (LTS)
 - Windows WebView2 Runtime (pre-installed on Windows 11)
 
 ### Run Locally
-```bash
+```powershell
 npm install
 npm run tauri dev
 ```
 
-### Run Verification Checks
-```bash
-# Backend checks & safety guard unit tests
-cd src-tauri
-cargo check
-cargo test
-
-# Frontend build check
-cd ..
-npm run build
+### Build Windows Installers
+```powershell
+npm run tauri build
 ```
 
-## Roadmap
-- [x] **Phase 1:** Tauri v2 scaffold, Rust safety gate + unit tests, parallel disk scanner, Drive Overview, Storage Explorer, Review Queue, Confirmation Modal, and Audit Log.
-- [x] **Phase 2:** Declarative YAML rule engine (`rules/cleanup_rules.yaml`) and Smart Cleanup view.
-- [x] **Phase 3:** Windows App Manager (Registry + AppX), supervised native uninstalls, and post-uninstall leftover scanner.
-- [x] **Phase 4:** Supervised Memory (RAM) Manager (live RAM/swap telemetry + grouped process monitor, safe Win32 working-set trim, supervised process termination with system-process denylist, and optional Admin-only standby list clear).
-- [x] **Phase 5:** Interactive Treemap/Sunburst visualization and two-pass `blake3` duplicate finder.
+### Run Verification Checks
+```powershell
+# Frontend typecheck & bundle
+npm run build
+
+# Backend linter & unit tests
+cd src-tauri
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
 
 ## Contributing & Security
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines on contributing code or adding new safe targets to `rules/cleanup_rules.yaml`.
-- See [`SECURITY.md`](SECURITY.md) to responsibly report path-guard bypasses or destructive bugs.
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines on contributing code or adding safe cleanup rules in `rules/cleanup_rules.yaml`.
+- See [`SECURITY.md`](SECURITY.md) to responsibly report safety-guard bypasses or destructive bugs.
 
 ## License
 Released under the [MIT License](LICENSE).

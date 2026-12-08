@@ -12,6 +12,7 @@ import { MemoryManager } from "./components/MemoryManager";
 import { ReviewQueue } from "./components/ReviewQueue";
 import { Sidebar } from "./components/Sidebar";
 import { SmartCleanup } from "./components/SmartCleanup";
+import { StartupManager } from "./components/StartupManager";
 import { StorageExplorer } from "./components/StorageExplorer";
 import { formatBytes } from "./lib/format";
 import {
@@ -24,6 +25,7 @@ import {
   getFolderChildren,
   listenScanProgress,
   pickFolderDialog,
+  refreshScannedFolder,
   startScan,
 } from "./lib/tauri";
 import type {
@@ -48,6 +50,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   cleanup: "Packages & Cache",
   duplicates: "Duplicates",
   apps: "Applications",
+  startup: "Startup",
   memory: "Memory",
   queue: "Review Queue",
   audit: "Audit Log",
@@ -284,6 +287,20 @@ export function App() {
     [pushNav]
   );
 
+  const handleRefreshCurrentFolder = useCallback(
+    async (path: string) => {
+      setScanError(null);
+      try {
+        const refreshed = await refreshScannedFolder(path);
+        setScanSummary(refreshed.summary);
+        setCurrentListing(refreshed.listing);
+      } catch (err) {
+        setScanError(extractErrorMessage(err));
+      }
+    },
+    []
+  );
+
   const handleToggleStage = useCallback((item: StagedItem) => {
     setStagedItems((prev) => {
       const exists = prev.some((i) => i.path === item.path);
@@ -351,22 +368,20 @@ export function App() {
         await Promise.all([loadAudit(), loadDrives()]);
 
         if (scanSummary?.root_path) {
+          const refreshTarget = previousPath ?? scanSummary.root_path;
           try {
-            const updated = await startScan(scanSummary.root_path);
-            setScanSummary(updated);
-            if (previousPath) {
-              try {
-                const preservedListing = await getFolderChildren(previousPath);
-                setCurrentListing(preservedListing);
-                return;
-              } catch {
-                // Fall back to scan root if previous folder was removed
-              }
-            }
-            const rootListing = await getFolderChildren(updated.root_path);
-            setCurrentListing(rootListing);
+            const refreshed = await refreshScannedFolder(refreshTarget);
+            setScanSummary(refreshed.summary);
+            setCurrentListing(refreshed.listing);
           } catch {
-            // Ignore post-cleanup refresh failure
+            try {
+              const updated = await startScan(scanSummary.root_path);
+              setScanSummary(updated);
+              const rootListing = await getFolderChildren(updated.root_path);
+              setCurrentListing(rootListing);
+            } catch {
+              // Ignore post-cleanup refresh failure
+            }
           }
         }
       } catch (err) {
@@ -475,6 +490,7 @@ export function App() {
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}
               onScanPath={(path) => void handleScanPath(path)}
+              onRefreshFolder={(path) => void handleRefreshCurrentFolder(path)}
               onCancelScan={() => void handleCancelScan()}
               onPickFolder={handlePickFolder}
               onNavigateFolder={(path) => void handleNavigateFolder(path)}
@@ -512,6 +528,14 @@ export function App() {
               isActive={activeTab === "apps"}
               stagedPaths={stagedPaths}
               onToggleStage={handleToggleStage}
+              onRefreshAudit={() => void loadAudit()}
+            />
+          </div>
+
+          <div className={activeTab === "startup" ? "block" : "hidden"}>
+            <StartupManager
+              isActive={activeTab === "startup"}
+              onRequestDeleteItem={handleRequestDeleteItem}
               onRefreshAudit={() => void loadAudit()}
             />
           </div>
