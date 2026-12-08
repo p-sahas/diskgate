@@ -1,6 +1,9 @@
+use crate::analyzer::similar::{
+    find_similar_files_with_progress, resolve_scan_roots, SimilarScanOptions, SimilarScanResult,
+};
 use crate::analyzer::{
-    analyze_scan_index, find_duplicates_with_progress, DuplicateScanResult, DuplicateScannerState,
-    ScanAnalytics,
+    analyze_scan_index, find_duplicates_multi_with_progress, DuplicateScanResult,
+    DuplicateScannerState, ScanAnalytics,
 };
 use crate::app_manager::{
     launch_app_uninstaller as run_launch_uninstaller, list_installed_apps as fetch_installed_apps,
@@ -19,8 +22,8 @@ use crate::memory::{
     MemoryActionReport, MemorySnapshot, StandbyClearResult,
 };
 use crate::safety::executor::{
-    default_audit_log_path, execute_cleanup_plan as run_cleanup_plan, read_audit_log,
-    AuditLogEntry, CleanupPlan, CleanupReport,
+    default_audit_log_path, execute_cleanup_plan_with_progress, read_audit_log, AuditLogEntry,
+    CleanupPlan, CleanupReport, CleanupState,
 };
 use crate::safety::guard::{preview_path_status, PathSafetyStatus};
 use crate::scanner::{
@@ -48,8 +51,10 @@ impl Drop for ScanningResetGuard {
 }
 
 #[tauri::command]
-pub fn get_drives() -> Result<Vec<DriveInfo>, AppError> {
-    Ok(list_drives())
+pub async fn get_drives() -> Result<Vec<DriveInfo>, AppError> {
+    tauri::async_runtime::spawn_blocking(list_drives)
+        .await
+        .map_err(|e| AppError::Internal(format!("Drive enumeration failed: {}", e)))
 }
 
 #[tauri::command]
@@ -105,20 +110,24 @@ pub fn cancel_scan(state: tauri::State<'_, ScannerState>) -> Result<(), AppError
 }
 
 #[tauri::command]
-pub fn get_folder_children(
+pub async fn get_folder_children(
     state: tauri::State<'_, ScannerState>,
     path: String,
 ) -> Result<FolderListing, AppError> {
-    let guard = state
-        .last_index
-        .read()
-        .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+    let last_index = Arc::clone(&state.last_index);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = last_index
+            .read()
+            .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
 
-    let index = guard
-        .as_ref()
-        .ok_or_else(|| AppError::NotFound("No scan results available. Run a scan first.".to_string()))?;
+        let index = guard.as_ref().ok_or_else(|| {
+            AppError::NotFound("No scan results available. Run a scan first.".to_string())
+        })?;
 
-    get_children(index, &path)
+        get_children(index, &path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Folder lookup failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -153,20 +162,48 @@ pub async fn refresh_scanned_folder(
 }
 
 #[tauri::command]
-pub fn preview_path_safety(path: String) -> PathSafetyStatus {
-    preview_path_status(std::path::Path::new(&path))
+pub async fn preview_path_safety(path: String) -> Result<PathSafetyStatus, AppError> {
+    tauri::async_runtime::spawn_blocking(move || preview_path_status(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| AppError::Internal(format!("Safety preview failed: {}", e)))
 }
 
 #[tauri::command]
-pub fn execute_cleanup_plan(plan: CleanupPlan) -> Result<CleanupReport, AppError> {
+pub async fn execute_cleanup_plan(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CleanupState>,
+    plan: CleanupPlan,
+) -> Result<CleanupReport, AppError> {
+    if state
+        .is_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::InvalidInput(
+            "A cleanup task is already running. Please wait for it to finish.".to_string(),
+        ));
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_running),
+    };
+
     let audit_path = default_audit_log_path()?;
-    run_cleanup_plan(plan, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_cleanup_plan_with_progress(plan, &audit_path, |progress| {
+            let _ = app.emit("cleanup:progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Cleanup execution task failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn get_audit_log(limit: Option<usize>) -> Result<Vec<AuditLogEntry>, AppError> {
+pub async fn get_audit_log(limit: Option<usize>) -> Result<Vec<AuditLogEntry>, AppError> {
     let audit_path = default_audit_log_path()?;
-    read_audit_log(&audit_path, limit)
+    tauri::async_runtime::spawn_blocking(move || read_audit_log(&audit_path, limit))
+        .await
+        .map_err(|e| AppError::Internal(format!("Audit log read failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -203,35 +240,45 @@ pub async fn list_installed_apps() -> Result<Vec<InstalledApp>, AppError> {
 }
 
 #[tauri::command]
-pub fn launch_app_uninstaller(
+pub async fn launch_app_uninstaller(
     app_name: String,
     uninstall_string: String,
     confirmed_by_user: bool,
 ) -> Result<UninstallLaunchResult, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_launch_uninstaller(&app_name, &uninstall_string, confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_launch_uninstaller(&app_name, &uninstall_string, confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Uninstaller launch failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn open_windows_apps_settings() -> Result<(), AppError> {
-    launch_windows_apps_settings()
+pub async fn open_windows_apps_settings() -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(launch_windows_apps_settings)
+        .await
+        .map_err(|e| AppError::Internal(format!("Open settings failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn remove_stale_app_entry(
+pub async fn remove_stale_app_entry(
     app_name: String,
     registry_scope: String,
     registry_key_name: String,
     confirmed_by_user: bool,
 ) -> Result<String, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_remove_stale_app_entry(
-        &app_name,
-        &registry_scope,
-        &registry_key_name,
-        confirmed_by_user,
-        &audit_path,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        run_remove_stale_app_entry(
+            &app_name,
+            &registry_scope,
+            &registry_key_name,
+            confirmed_by_user,
+            &audit_path,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Stale entry cleanup failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -261,27 +308,39 @@ pub async fn get_memory_snapshot() -> Result<MemorySnapshot, AppError> {
 }
 
 #[tauri::command]
-pub fn trim_working_sets(
+pub async fn trim_working_sets(
     pids: Vec<u32>,
     confirmed_by_user: bool,
 ) -> Result<MemoryActionReport, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_trim_working_sets(pids, confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_trim_working_sets(pids, confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Trim RAM task failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn terminate_processes(
+pub async fn terminate_processes(
     pids: Vec<u32>,
     confirmed_by_user: bool,
 ) -> Result<MemoryActionReport, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_terminate_processes(pids, confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_terminate_processes(pids, confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Terminate process task failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn clear_standby_list(confirmed_by_user: bool) -> Result<StandbyClearResult, AppError> {
+pub async fn clear_standby_list(confirmed_by_user: bool) -> Result<StandbyClearResult, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_clear_standby_list(confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_clear_standby_list(confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Standby list clear failed: {}", e)))?
 }
 
 // --- Startup Apps Manager ---
@@ -294,43 +353,55 @@ pub async fn list_startup_items() -> Result<Vec<StartupItem>, AppError> {
 }
 
 #[tauri::command]
-pub fn set_startup_item_enabled(
+pub async fn set_startup_item_enabled(
     name: String,
     scope: String,
     enabled: bool,
     confirmed_by_user: bool,
 ) -> Result<String, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_set_startup_item_enabled(&name, &scope, enabled, confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_set_startup_item_enabled(&name, &scope, enabled, confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Startup update failed: {}", e)))?
 }
 
 #[tauri::command]
-pub fn remove_startup_registry_entry(
+pub async fn remove_startup_registry_entry(
     name: String,
     scope: String,
     confirmed_by_user: bool,
 ) -> Result<String, AppError> {
     let audit_path = default_audit_log_path()?;
-    run_remove_startup_registry_entry(&name, &scope, confirmed_by_user, &audit_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        run_remove_startup_registry_entry(&name, &scope, confirmed_by_user, &audit_path)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Startup entry removal failed: {}", e)))?
 }
 
 // --- Phase 5: Analytics & Two-Pass blake3 Duplicate Finder ---
 
 #[tauri::command]
-pub fn get_scan_analytics(
+pub async fn get_scan_analytics(
     state: tauri::State<'_, ScannerState>,
     path: Option<String>,
 ) -> Result<ScanAnalytics, AppError> {
-    let guard = state
-        .last_index
-        .read()
-        .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+    let last_index = Arc::clone(&state.last_index);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = last_index
+            .read()
+            .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
 
-    let index = guard
-        .as_ref()
-        .ok_or_else(|| AppError::NotFound("No scan results available. Run a scan first.".to_string()))?;
+        let index = guard.as_ref().ok_or_else(|| {
+            AppError::NotFound("No scan results available. Run a scan first.".to_string())
+        })?;
 
-    analyze_scan_index(index, path.as_deref())
+        analyze_scan_index(index, path.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Analytics task failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -339,6 +410,7 @@ pub async fn find_duplicates(
     state: tauri::State<'_, DuplicateScannerState>,
     path: String,
     min_size_bytes: u64,
+    skip_system_dirs: Option<bool>,
 ) -> Result<DuplicateScanResult, AppError> {
     if path.trim().is_empty() {
         return Err(AppError::InvalidInput(
@@ -360,15 +432,58 @@ pub async fn find_duplicates(
 
     state.cancel_flag.store(false, Ordering::SeqCst);
     let cancel_flag = Arc::clone(&state.cancel_flag);
-    let target = PathBuf::from(&path);
+    let roots = resolve_scan_roots(&[path])?;
+    let prune_system = skip_system_dirs.unwrap_or(false);
 
     tauri::async_runtime::spawn_blocking(move || {
-        find_duplicates_with_progress(&target, min_size_bytes, &cancel_flag, |progress| {
+        find_duplicates_multi_with_progress(
+            &roots,
+            min_size_bytes,
+            prune_system,
+            &cancel_flag,
+            |progress| {
+                let _ = app.emit("duplicate:progress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Duplicate scan task failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn find_similar_files(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DuplicateScannerState>,
+    options: SimilarScanOptions,
+) -> Result<SimilarScanResult, AppError> {
+    if options.paths.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Select at least one folder or drive to scan".to_string(),
+        ));
+    }
+
+    if state
+        .is_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::ScanInProgress);
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_scanning),
+    };
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        find_similar_files_with_progress(&options, &cancel_flag, |progress| {
             let _ = app.emit("duplicate:progress", progress);
         })
     })
     .await
-    .map_err(|e| AppError::Internal(format!("Duplicate scan task failed: {}", e)))?
+    .map_err(|e| AppError::Internal(format!("Similar file scan task failed: {}", e)))?
 }
 
 #[tauri::command]
@@ -404,35 +519,55 @@ pub fn format_explorer_select_arg(clean_path: &str) -> String {
     format!("/select,\"{}\"", clean_path)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AppMeta {
+    pub version: String,
+    pub is_elevated: bool,
+}
+
 #[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), AppError> {
-    let clean = normalize_explorer_target(&path)?;
-    let target = std::path::Path::new(&clean);
-    if !target.exists() {
-        return Err(AppError::NotFound(clean));
+pub fn get_app_meta() -> AppMeta {
+    AppMeta {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        is_elevated: crate::memory::is_process_elevated(),
     }
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let bytes = clean.as_bytes();
-        let is_drive_root =
-            bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-
-        if is_drive_root {
-            std::process::Command::new("explorer.exe")
-                .arg(&clean)
-                .spawn()
-                .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
-        } else {
-            std::process::Command::new("explorer.exe")
-                .raw_arg(format_explorer_select_arg(&clean))
-                .spawn()
-                .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean = normalize_explorer_target(&path)?;
+        let target = std::path::Path::new(&clean);
+        if !target.exists() {
+            return Err(AppError::NotFound(clean));
         }
-    }
 
-    Ok(())
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let bytes = clean.as_bytes();
+            let is_drive_root = bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\';
+
+            if is_drive_root {
+                std::process::Command::new("explorer.exe")
+                    .arg(&clean)
+                    .spawn()
+                    .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+            } else {
+                std::process::Command::new("explorer.exe")
+                    .raw_arg(format_explorer_select_arg(&clean))
+                    .spawn()
+                    .map_err(|e| AppError::Io(format!("Failed to launch explorer.exe: {}", e)))?;
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Explorer launch failed: {}", e)))?
 }
 
 #[cfg(test)]

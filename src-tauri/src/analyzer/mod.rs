@@ -1,9 +1,11 @@
+pub mod similar;
+
 use crate::error::AppError;
-use crate::safety::guard::{normalize_windows_path, preview_path_status, strip_verbatim_prefix};
+use crate::safety::guard::{normalize_windows_path, strip_verbatim_prefix};
 use crate::scanner::ScanIndex;
-use jwalk::WalkDir;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use similar::{group_exact_file_ref, walk_candidate_files, WalkConfig, WalkedFile};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -289,15 +291,6 @@ pub fn analyze_scan_index(
     })
 }
 
-#[derive(Clone)]
-struct CandidateFile {
-    path: PathBuf,
-    display_path: String,
-    name: String,
-    size: u64,
-    modified_at: Option<i64>,
-}
-
 fn hash_prefix_16kb(path: &Path) -> Option<[u8; 32]> {
     let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 16 * 1024];
@@ -337,7 +330,7 @@ pub fn find_duplicates_with_progress<F>(
     root: &Path,
     min_size_bytes: u64,
     cancel_flag: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<DuplicateScanResult, AppError>
 where
     F: FnMut(DuplicateProgress),
@@ -351,83 +344,62 @@ where
             root.display()
         )));
     }
+    find_duplicates_multi_with_progress(
+        &[root.to_path_buf()],
+        min_size_bytes,
+        false,
+        cancel_flag,
+        on_progress,
+    )
+}
+
+pub fn find_duplicates_multi_with_progress<F>(
+    roots: &[PathBuf],
+    min_size_bytes: u64,
+    skip_system_dirs: bool,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<DuplicateScanResult, AppError>
+where
+    F: FnMut(DuplicateProgress),
+{
+    if roots.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Select at least one directory or drive to scan".to_string(),
+        ));
+    }
 
     let started = Instant::now();
-    let mut last_emit = Instant::now();
-    let root_display = strip_verbatim_prefix(&root.to_string_lossy());
-    let mut files_examined = 0u64;
-    let mut by_size: HashMap<u64, Vec<CandidateFile>> = HashMap::new();
+    let root_display = roots
+        .iter()
+        .map(|r| strip_verbatim_prefix(&r.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
 
-    on_progress(DuplicateProgress {
-        stage: "Scanning files & grouping by size".to_string(),
-        files_examined: 0,
-        candidates_hashed: 0,
-        total_candidates: 0,
-        bytes_hashed: 0,
-        elapsed_ms: 0,
-    });
+    let (walked, files_examined) = walk_candidate_files(
+        roots,
+        &WalkConfig {
+            min_size_bytes,
+            max_size_bytes: None,
+            skip_system_dirs,
+            stage_label: "Scanning files & grouping by size",
+            started,
+        },
+        cancel_flag,
+        |_| true,
+        &mut on_progress,
+    )?;
 
-    // Pass 1: Walk directory and group by exact byte size
-    for (idx, entry_res) in WalkDir::new(root)
-        .follow_links(false)
-        .skip_hidden(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(0))
-        .into_iter()
-        .enumerate()
-    {
-        if idx % 256 == 0 && cancel_flag.load(Ordering::Relaxed) {
-            return Err(AppError::ScanCancelled);
-        }
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        files_examined = files_examined.saturating_add(1);
-        let size = meta.len();
-        if size == 0 || size < min_size_bytes {
-            continue;
-        }
-
-        let path = entry.path();
-        let display_path = strip_verbatim_prefix(&path.to_string_lossy());
-        let name = entry.file_name().to_string_lossy().to_string();
-        let modified_at = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-
-        by_size.entry(size).or_default().push(CandidateFile {
-            path,
-            display_path,
-            name,
-            size,
-            modified_at,
-        });
-
-        if last_emit.elapsed().as_millis() >= 100 {
-            on_progress(DuplicateProgress {
-                stage: "Scanning files & grouping by size".to_string(),
-                files_examined,
-                candidates_hashed: 0,
-                total_candidates: 0,
-                bytes_hashed: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-            last_emit = Instant::now();
-        }
+    let mut by_size: HashMap<u64, Vec<WalkedFile>> = HashMap::new();
+    for file in walked {
+        by_size.entry(file.size).or_default().push(file);
     }
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(AppError::ScanCancelled);
     }
 
-    let size_collisions: Vec<CandidateFile> = by_size
+    let size_collisions: Vec<WalkedFile> = by_size
         .into_values()
         .filter(|group| group.len() > 1)
         .flatten()
@@ -444,7 +416,7 @@ where
     });
 
     // Pass 2a: Hash first 16 KB of size-colliding files in parallel
-    type PrefixHashEntry = ((u64, [u8; 32]), CandidateFile);
+    type PrefixHashEntry = ((u64, [u8; 32]), WalkedFile);
     let prefix_done = AtomicU64::new(0);
     let prefix_results: Vec<Option<PrefixHashEntry>> = size_collisions
         .into_par_iter()
@@ -462,12 +434,12 @@ where
         return Err(AppError::ScanCancelled);
     }
 
-    let mut by_prefix: HashMap<(u64, [u8; 32]), Vec<CandidateFile>> = HashMap::new();
+    let mut by_prefix: HashMap<(u64, [u8; 32]), Vec<WalkedFile>> = HashMap::new();
     for item in prefix_results.into_iter().flatten() {
         by_prefix.entry(item.0).or_default().push(item.1);
     }
 
-    let full_hash_candidates: Vec<CandidateFile> = by_prefix
+    let full_hash_candidates: Vec<WalkedFile> = by_prefix
         .into_values()
         .filter(|group| group.len() > 1)
         .flatten()
@@ -486,7 +458,7 @@ where
     // Pass 2b: Stream-hash full files with blake3 in parallel
     let bytes_hashed = AtomicU64::new(0);
     let full_done = AtomicU64::new(0);
-    let full_results: Vec<Option<((u64, String), CandidateFile)>> = full_hash_candidates
+    let full_results: Vec<Option<((u64, String), WalkedFile)>> = full_hash_candidates
         .into_par_iter()
         .map(|cand| {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -512,7 +484,7 @@ where
         elapsed_ms: started.elapsed().as_millis() as u64,
     });
 
-    let mut by_full_hash: HashMap<(u64, String), Vec<CandidateFile>> = HashMap::new();
+    let mut by_full_hash: HashMap<(u64, String), Vec<WalkedFile>> = HashMap::new();
     for item in full_results.into_iter().flatten() {
         by_full_hash.entry(item.0).or_default().push(item.1);
     }
@@ -523,20 +495,7 @@ where
         .map(|((file_size, hash), mut files)| {
             files.sort_by(|a, b| a.display_path.cmp(&b.display_path));
             let wasted_bytes = file_size.saturating_mul((files.len() as u64).saturating_sub(1));
-            let entries = files
-                .into_iter()
-                .map(|f| {
-                    let safety = preview_path_status(Path::new(&f.display_path));
-                    DuplicateFileEntry {
-                        path: f.display_path,
-                        name: f.name,
-                        modified_at: f.modified_at,
-                        is_protected: !safety.allowed && !safety.is_git_repo,
-                        is_git_repo: safety.is_git_repo,
-                        protection_reason: safety.reason,
-                    }
-                })
-                .collect();
+            let entries = files.iter().map(group_exact_file_ref).collect();
             DuplicateGroup {
                 hash,
                 file_size,

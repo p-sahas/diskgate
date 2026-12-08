@@ -49,14 +49,14 @@ export function ReviewQueue({
             <button
               type="button"
               onClick={onClearQueue}
-              className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              className="h-9 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 text-[13px] font-medium text-zinc-300 hover:bg-zinc-800"
             >
               Clear
             </button>
             <button
               type="button"
               onClick={onOpenConfirmModal}
-              className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+              className="h-9 rounded-md bg-rose-600 px-4 text-[13px] font-semibold text-white hover:bg-rose-500"
             >
               Delete {items.length} Item(s)…
             </button>
@@ -159,17 +159,17 @@ export function ReviewQueue({
                           type="button"
                           title="Open in File Explorer"
                           onClick={() => void handleReveal(item.path)}
-                          className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                          className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
+                          <ExternalLink className="h-4 w-4" />
                         </button>
                         <button
                           type="button"
                           onClick={() => onRemoveItem(item.path)}
                           title="Remove from queue"
-                          className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                          className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-4 w-4" />
                         </button>
                       </div>
                     </td>

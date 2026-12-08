@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "diskgate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -683,6 +683,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "trash",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winreg",
 ]

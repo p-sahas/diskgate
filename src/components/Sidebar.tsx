@@ -7,6 +7,8 @@ interface SidebarProps {
   stagedCount: number;
   stagedBytes: number;
   isScanning: boolean;
+  appVersion: string;
+  isElevated: boolean;
 }
 
 interface NavGroup {
@@ -24,6 +26,8 @@ export function Sidebar({
   stagedCount,
   stagedBytes,
   isScanning,
+  appVersion,
+  isElevated,
 }: SidebarProps) {
   const groups: NavGroup[] = [
     {
@@ -32,7 +36,7 @@ export function Sidebar({
         { id: "overview", label: "Drives" },
         { id: "explorer", label: "Explorer" },
         { id: "cleanup", label: "Packages & Cache" },
-        { id: "duplicates", label: "Duplicates" },
+        { id: "duplicates", label: "Duplicates & Similar" },
       ],
     },
     {
@@ -57,9 +61,9 @@ export function Sidebar({
   ];
 
   return (
-    <aside className="flex h-full w-52 shrink-0 flex-col border-r border-zinc-800/90 bg-[#111113]">
-      <div className="flex h-11 items-center justify-between border-b border-zinc-800/90 px-4">
-        <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
+    <aside className="flex h-full w-56 shrink-0 flex-col border-r border-zinc-800/90 bg-[#111113]">
+      <div className="flex h-13 items-center justify-between border-b border-zinc-800/90 px-4">
+        <span className="text-sm font-semibold tracking-tight text-zinc-100">
           DiskGate
         </span>
         {isScanning && (
@@ -67,10 +71,10 @@ export function Sidebar({
         )}
       </div>
 
-      <nav className="flex-1 space-y-5 overflow-y-auto px-2.5 py-3">
+      <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-3.5">
         {groups.map((group) => (
           <div key={group.heading}>
-            <div className="mb-1 px-2.5 text-[11px] font-medium text-zinc-500">
+            <div className="mb-1.5 px-3 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
               {group.heading}
             </div>
             <div className="space-y-0.5">
@@ -81,15 +85,15 @@ export function Sidebar({
                     key={item.id}
                     type="button"
                     onClick={() => onSelectTab(item.id)}
-                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                    className={`flex w-full items-center justify-between rounded-md px-3 py-2.5 text-left text-[13.5px] transition-colors ${
                       active
-                        ? "bg-zinc-800/90 font-medium text-zinc-100"
-                        : "text-zinc-400 hover:bg-zinc-800/40 hover:text-zinc-200"
+                        ? "bg-zinc-800 font-medium text-white"
+                        : "text-zinc-400 hover:bg-zinc-800/45 hover:text-zinc-200"
                     }`}
                   >
                     <span>{item.label}</span>
                     {item.badge && (
-                      <span className="rounded bg-zinc-700/80 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 tabular-nums">
+                      <span className="rounded bg-zinc-700/80 px-2 py-0.5 font-mono text-[11px] text-zinc-200 tabular-nums">
                         {item.badge}
                       </span>
                     )}
@@ -101,7 +105,7 @@ export function Sidebar({
         ))}
       </nav>
 
-      <div className="border-t border-zinc-800/90 px-4 py-3 text-[11px] text-zinc-500">
+      <div className="space-y-1.5 border-t border-zinc-800/90 px-4 py-3 text-[11px] text-zinc-500">
         {stagedCount > 0 ? (
           <button
             type="button"
@@ -114,8 +118,20 @@ export function Sidebar({
             </span>
           </button>
         ) : (
-          <span>Recycle Bin · Supervised</span>
+          <div>Recycle Bin · Supervised</div>
         )}
+        <div className="flex items-center justify-between text-[10px]">
+          <span className="font-mono text-zinc-500">v{appVersion}</span>
+          <span
+            className={
+              isElevated
+                ? "rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300"
+                : "rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-400"
+            }
+          >
+            {isElevated ? "Admin" : "Standard"}
+          </span>
+        </div>
       </div>
     </aside>
   );

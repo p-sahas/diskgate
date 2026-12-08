@@ -173,7 +173,7 @@ fn compute_target_size(path: &Path) -> (u64, u64, bool) {
     for entry in WalkDir::new(path)
         .follow_links(false)
         .skip_hidden(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(0))
+        .parallelism(jwalk::Parallelism::Serial)
         .into_iter()
         .flatten()
     {

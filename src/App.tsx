@@ -8,6 +8,7 @@ import {
 } from "./components/ConfirmationModal";
 import { DriveOverview } from "./components/DriveOverview";
 import { DuplicateFinder } from "./components/DuplicateFinder";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MemoryManager } from "./components/MemoryManager";
 import { ReviewQueue } from "./components/ReviewQueue";
 import { Sidebar } from "./components/Sidebar";
@@ -19,17 +20,21 @@ import {
   cancelScan,
   executeCleanupPlan,
   extractErrorMessage,
+  getAppMeta,
   getAuditLog,
   getAuditLogPath,
   getDrives,
   getFolderChildren,
+  listenCleanupProgress,
   listenScanProgress,
   pickFolderDialog,
   refreshScannedFolder,
   startScan,
 } from "./lib/tauri";
 import type {
+  AppMeta,
   AuditLogEntry,
+  CleanupProgress,
   CleanupReport,
   DriveInfo,
   FolderListing,
@@ -48,7 +53,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   overview: "Drives",
   explorer: "Explorer",
   cleanup: "Packages & Cache",
-  duplicates: "Duplicates",
+  duplicates: "Duplicates & Similar",
   apps: "Applications",
   startup: "Startup",
   memory: "Memory",
@@ -79,12 +84,22 @@ export function App() {
   const [stagedItems, setStagedItems] = useState<StagedItem[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [executingCleanup, setExecutingCleanup] = useState(false);
+  const [cleanupProgress, setCleanupProgress] =
+    useState<CleanupProgress | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [lastReport, setLastReport] = useState<CleanupReport | null>(null);
+  const [deletedBatch, setDeletedBatch] = useState<{
+    id: number;
+    paths: string[];
+  } | null>(null);
 
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [auditLogPath, setAuditLogPath] = useState("");
   const [loadingAudit, setLoadingAudit] = useState(false);
+  const [appMeta, setAppMeta] = useState<AppMeta>({
+    version: "0.2.0",
+    is_elevated: false,
+  });
 
   const stagedPaths = useMemo(
     () => new Set(stagedItems.map((i) => i.path)),
@@ -213,16 +228,26 @@ export function App() {
   useEffect(() => {
     void loadDrives();
     void loadAudit();
+    void getAppMeta()
+      .then((meta) => setAppMeta(meta))
+      .catch(() => {});
 
-    let unlisten: (() => void) | undefined;
+    let unlistenScan: (() => void) | undefined;
+    let unlistenCleanup: (() => void) | undefined;
     void listenScanProgress((progress) => {
       setScanProgress(progress);
     }).then((fn) => {
-      unlisten = fn;
+      unlistenScan = fn;
+    });
+    void listenCleanupProgress((progress) => {
+      setCleanupProgress(progress);
+    }).then((fn) => {
+      unlistenCleanup = fn;
     });
 
     return () => {
-      if (unlisten) unlisten();
+      if (unlistenScan) unlistenScan();
+      if (unlistenCleanup) unlistenCleanup();
     };
   }, [loadDrives, loadAudit]);
 
@@ -344,6 +369,12 @@ export function App() {
       if (stagedItems.length === 0) return;
       const previousPath = currentListing?.current_path;
       setExecutingCleanup(true);
+      setCleanupProgress({
+        completed: 0,
+        total: stagedItems.length,
+        current_path: stagedItems[0]?.path ?? "",
+        mode: opts.deleteMode,
+      });
       setCleanupError(null);
 
       try {
@@ -362,6 +393,20 @@ export function App() {
         });
 
         setLastReport(report);
+        const removed = report.outcomes
+          .filter(
+            (o) =>
+              o.status === "moved_to_recycle_bin" ||
+              o.status === "permanently_deleted" ||
+              o.status === "scheduled_delete_on_reboot"
+          )
+          .map((o) => o.path);
+        if (removed.length > 0) {
+          setDeletedBatch((prev) => ({
+            id: (prev?.id ?? 0) + 1,
+            paths: removed,
+          }));
+        }
         setStagedItems([]);
         setConfirmOpen(false);
         selectTab("queue");
@@ -388,6 +433,7 @@ export function App() {
         setCleanupError(extractErrorMessage(err));
       } finally {
         setExecutingCleanup(false);
+        setCleanupProgress(null);
       }
     },
     [
@@ -408,34 +454,36 @@ export function App() {
         stagedCount={stagedItems.length}
         stagedBytes={stagedBytes}
         isScanning={isScanning}
+        appVersion={appMeta.version}
+        isElevated={appMeta.is_elevated}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Navigation Bar with Back / Forward */}
-        <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-[#0b0b0d] px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex items-center gap-1">
+        <header className="flex h-13 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-[#0b0b0d] px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={goBack}
                 disabled={!canGoBack}
                 title="Back (Alt+Left)"
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-25"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="h-4 w-4" />
               </button>
               <button
                 type="button"
                 onClick={goForward}
                 disabled={!canGoForward}
                 title="Forward (Alt+Right)"
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-25"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
               >
-                <ArrowRight className="h-3.5 w-3.5" />
+                <ArrowRight className="h-4 w-4" />
               </button>
             </div>
 
-            <span className="text-[13px] font-medium text-zinc-100">
+            <span className="text-sm font-semibold text-zinc-100">
               {TAB_LABELS[activeTab]}
             </span>
 
@@ -451,14 +499,14 @@ export function App() {
               <button
                 type="button"
                 onClick={() => selectTab("queue")}
-                className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800 tabular-nums"
+                className="h-8 rounded-md border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums"
               >
                 Queue: {stagedItems.length} ({formatBytes(stagedBytes)})
               </button>
               <button
                 type="button"
                 onClick={handleOpenConfirmModal}
-                className="rounded bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                className="h-8 rounded-md bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
               >
                 Delete ({stagedItems.length})…
               </button>
@@ -466,9 +514,10 @@ export function App() {
           )}
         </header>
 
-        {/* Keep-alive Tab Views so state & scan results persist across switches */}
-        <main className="flex-1 overflow-y-auto p-5">
-          <div className={activeTab === "overview" ? "block" : "hidden"}>
+        {/* Keep-alive Tab Views wrapped in ErrorBoundary */}
+        <main className="min-h-0 flex-1 overflow-y-auto p-5">
+          <ErrorBoundary onReset={() => selectTab("overview")}>
+            <div className={activeTab === "overview" ? "block" : "hidden"}>
             <DriveOverview
               drives={drives}
               loadingDrives={loadingDrives}
@@ -504,6 +553,7 @@ export function App() {
             <SmartCleanup
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}
+              deletedBatch={deletedBatch}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
               onRequestDeleteItem={handleRequestDeleteItem}
@@ -516,6 +566,7 @@ export function App() {
               drives={drives}
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}
+              deletedBatch={deletedBatch}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
               onRequestDeleteItem={handleRequestDeleteItem}
@@ -572,6 +623,7 @@ export function App() {
               onRefresh={() => void loadAudit()}
             />
           </div>
+          </ErrorBoundary>
         </main>
       </div>
 
@@ -579,6 +631,7 @@ export function App() {
         open={confirmOpen}
         items={stagedItems}
         executing={executingCleanup}
+        progress={cleanupProgress}
         errorMessage={cleanupError}
         onCancel={() => {
           if (!executingCleanup) setConfirmOpen(false);

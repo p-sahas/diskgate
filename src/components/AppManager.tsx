@@ -216,10 +216,10 @@ export function AppManager({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Search applications or publishers…"
-          className="min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
+          className="h-9 min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
         />
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           {[
             { id: "all", label: `All (${apps.length})` },
             { id: "missing", label: `Missing (${missingCount})` },
@@ -230,7 +230,7 @@ export function AppManager({
               key={tab.id}
               type="button"
               onClick={() => setSourceFilter(tab.id)}
-              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                 sourceFilter === tab.id
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -245,7 +245,7 @@ export function AppManager({
           type="button"
           onClick={() => void loadApps()}
           disabled={loading}
-          className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+          className="h-9 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
         >
           {loading ? "Refreshing…" : "Refresh"}
         </button>

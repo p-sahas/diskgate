@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -18,6 +19,19 @@ fn default_delete_mode() -> String {
 }
 
 static PLAN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub struct CleanupState {
+    pub is_running: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub current_path: String,
+    pub mode: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupItem {
@@ -227,6 +241,17 @@ pub fn execute_cleanup_plan(
     plan: CleanupPlan,
     audit_log_path: &Path,
 ) -> Result<CleanupReport, AppError> {
+    execute_cleanup_plan_with_progress(plan, audit_log_path, |_| {})
+}
+
+pub fn execute_cleanup_plan_with_progress<F>(
+    plan: CleanupPlan,
+    audit_log_path: &Path,
+    mut on_progress: F,
+) -> Result<CleanupReport, AppError>
+where
+    F: FnMut(CleanupProgress),
+{
     if !plan.confirmed_by_user {
         return Err(AppError::SafetyViolation {
             path: "<cleanup_plan>".to_string(),
@@ -285,13 +310,21 @@ pub fn execute_cleanup_plan(
     };
 
     let mut seen_paths = HashSet::new();
-    let mut outcomes = Vec::with_capacity(plan.items.len());
+    let total_items = plan.items.len();
+    let mut outcomes = Vec::with_capacity(total_items);
     let mut succeeded = 0usize;
     let mut blocked = 0usize;
     let mut failed = 0usize;
     let mut bytes_freed = 0u64;
 
     for (idx, item) in plan.items.iter().enumerate() {
+        on_progress(CleanupProgress {
+            completed: idx,
+            total: total_items,
+            current_path: item.path.clone(),
+            mode: mode.to_string(),
+        });
+
         let norm = normalize_windows_path(&item.path);
         if norm.is_empty() || !seen_paths.insert(norm) {
             continue;
@@ -396,6 +429,13 @@ pub fn execute_cleanup_plan(
     }
 
     let total_requested = outcomes.len();
+
+    on_progress(CleanupProgress {
+        completed: total_items,
+        total: total_items,
+        current_path: String::new(),
+        mode: mode.to_string(),
+    });
 
     Ok(CleanupReport {
         plan_id,

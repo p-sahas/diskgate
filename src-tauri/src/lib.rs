@@ -9,6 +9,7 @@ pub mod scanner;
 pub mod startup;
 
 use analyzer::DuplicateScannerState;
+use safety::executor::CleanupState;
 use scanner::ScannerState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -17,6 +18,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ScannerState::default())
         .manage(DuplicateScannerState::default())
+        .manage(CleanupState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_drives,
             commands::start_scan,
@@ -43,7 +45,9 @@ pub fn run() {
             commands::remove_startup_registry_entry,
             commands::get_scan_analytics,
             commands::find_duplicates,
+            commands::find_similar_files,
             commands::cancel_duplicate_scan,
+            commands::get_app_meta,
             commands::reveal_in_explorer,
         ])
         .run(tauri::generate_context!())

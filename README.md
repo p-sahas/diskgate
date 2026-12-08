@@ -14,7 +14,7 @@ Scan (Read-Only) -> Stage (Review Queue) -> Confirm (Explicit Modal) -> Execute 
 - **Fast Parallel Disk Scanner & Single-Folder Refresh:** Multithreaded Rust traversal with live progress streaming, cancellation, and fast subtree re-indexing (`Refresh Folder`) that rolls deltas up to the scan root without rescanning the full drive.
 - **Storage Explorer:** Drill down with browser-style Back/Forward navigation, inspect size rollups and Top 100 largest files, view Treemap & Extension/Age analytics, reveal any item in File Explorer, and stage or delete items directly through the confirmation modal.
 - **Declarative Smart Cleanup:** YAML-driven rules (`rules/cleanup_rules.yaml`) targeting OS temp folders, browser caches, ML model caches, and developer packages/artifacts (`npm`, `pnpm`, `pip`, `uv`, `cargo`, `node_modules`, `.venv`, `venv`, `target`) with explicit risk levels (`Safe`, `Review`, `Caution`).
-- **Two-Pass Duplicate Finder:** Exact file-size + partial/full `blake3` hashing to find byte-identical files and stage extra copies safely.
+- **Two-Pass Duplicate & Similar Files Finder:** Scan a folder, individual drive, or **All Local Drives** (with automatic OS/cache folder pruning) for byte-identical duplicates (`blake3`), perceptually similar images (Windows WIC 64-bit dHash), similar filenames/versions, and near-duplicate text/code files (64-bit SimHash).
 - **Supervised App Manager:** Inspect Win32 and MSIX/AppX applications, detect entries missing from disk (stale entries) with focus auto-refresh, launch native interactive uninstallers, remove stale Uninstall registry entries with confirmation, and scan leftover `AppData`/`ProgramData` directories.
 - **Supervised Startup Manager:** View Windows `Run` registry keys (`HKCU` / `HKLM`) and Startup folders, detect missing targets, toggle enable/disable state via `StartupApproved`, and remove stale startup entries with explicit confirmation.
 - **Supervised Memory (RAM) Manager:** Live physical RAM and swap telemetry, grouped process monitor, safe Win32 working-set trimming (`EmptyWorkingSet`), supervised process termination with a critical-process denylist, and optional Administrator-only Standby List clearing.
@@ -24,9 +24,25 @@ Scan (Read-Only) -> Stage (Review Queue) -> Confirm (Explicit Modal) -> Execute 
   - Non-bypassable denylist blocks drive roots, critical Windows directories, user profile/shell roots, and unsafe symlinks/junctions (while supporting OneDrive placeholder folders), plus a high-friction confirmation override for `.git` repositories.
   - Every executed and blocked action is recorded in a local JSONL audit log with CSV and JSON export.
 
+## Download & Install (Windows)
+
+Pre-built Windows x64 installers (`.msi` and `-setup.exe`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/p-sahas/diskgate/releases). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+
+### Administrator Privileges (UAC)
+Release builds embed an Administrator execution manifest (`requireAdministrator`) and prompt Windows UAC on launch. Elevation is needed so supervised cleanup of `Program Files`, machine-wide (`HKLM`) Uninstall/Startup registry keys, delete-on-reboot scheduling, and RAM Standby List clearing work without `Access is denied` errors.
+
+### Windows SmartScreen & Checksum Verification
+Because the GitHub Releases installers are currently **unsigned open-source binaries**, Microsoft Defender SmartScreen may show *"Windows protected your PC"* on a freshly downloaded `.exe` or `.msi`.
+
+Before accepting SmartScreen (**More info** -> **Run anyway**), verify the installer's SHA-256 hash against the `SHA256SUMS.txt` attached to the release (or build directly from source):
+
+```powershell
+Get-FileHash .\DiskGate_0.2.0_x64-setup.exe -Algorithm SHA256
+```
+
 ## Tech Stack
 - **Desktop Runtime:** Tauri v2
-- **Backend:** Rust (`rayon`, `jwalk`, `trash`, `sysinfo`, `blake3`, `winreg`, `windows-sys`, `serde_yaml`, `thiserror`)
+- **Backend:** Rust (`rayon`, `jwalk`, `trash`, `sysinfo`, `blake3`, `winreg`, `windows`, `windows-sys`, `serde_yaml`, `thiserror`)
 - **Frontend:** React, TypeScript (strict), Vite, Tailwind CSS
 
 ## Development Setup

@@ -3,8 +3,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppErrorPayload,
+  AppMeta,
   AuditLogEntry,
   CleanupPlan,
+  CleanupProgress,
   CleanupReport,
   CleanupRulesFile,
   DriveInfo,
@@ -20,6 +22,8 @@ import type {
   ScanAnalytics,
   ScanProgress,
   ScanSummary,
+  SimilarScanOptions,
+  SimilarScanResult,
   SmartScanResult,
   StandbyClearResult,
   StartupItem,
@@ -209,12 +213,20 @@ export async function getScanAnalytics(path?: string): Promise<ScanAnalytics> {
 
 export async function findDuplicates(
   path: string,
-  minSizeBytes: number
+  minSizeBytes: number,
+  skipSystemDirs = true
 ): Promise<DuplicateScanResult> {
   return invoke<DuplicateScanResult>("find_duplicates", {
     path,
     minSizeBytes,
+    skipSystemDirs,
   });
+}
+
+export async function findSimilarFiles(
+  options: SimilarScanOptions
+): Promise<SimilarScanResult> {
+  return invoke<SimilarScanResult>("find_similar_files", { options });
 }
 
 export async function cancelDuplicateScan(): Promise<void> {
@@ -225,10 +237,22 @@ export async function revealInExplorer(path: string): Promise<void> {
   return invoke<void>("reveal_in_explorer", { path });
 }
 
+export async function getAppMeta(): Promise<AppMeta> {
+  return invoke<AppMeta>("get_app_meta");
+}
+
 export async function listenDuplicateProgress(
   handler: (progress: DuplicateProgress) => void
 ): Promise<UnlistenFn> {
   return listen<DuplicateProgress>("duplicate:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function listenCleanupProgress(
+  handler: (progress: CleanupProgress) => void
+): Promise<UnlistenFn> {
+  return listen<CleanupProgress>("cleanup:progress", (event) => {
     handler(event.payload);
   });
 }

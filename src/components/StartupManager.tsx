@@ -170,10 +170,10 @@ export function StartupManager({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Filter startup items or commands…"
-          className="min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
+          className="h-9 min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
         />
 
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
           {[
             { id: "all", label: `All (${items.length})` },
             { id: "enabled", label: `Enabled (${counts.enabled})` },
@@ -184,7 +184,7 @@ export function StartupManager({
               key={tab.id}
               type="button"
               onClick={() => setFilter(tab.id as StatusFilter)}
-              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                 filter === tab.id
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -199,7 +199,7 @@ export function StartupManager({
           type="button"
           onClick={() => void loadStartup()}
           disabled={loading}
-          className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+          className="h-9 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
         >
           {loading ? "Refreshing…" : "Refresh"}
         </button>

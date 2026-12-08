@@ -796,7 +796,7 @@ fn compute_dir_size_fast(dir: &Path) -> (u64, u64) {
     for entry in WalkDir::new(dir)
         .follow_links(false)
         .skip_hidden(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(0))
+        .parallelism(jwalk::Parallelism::Serial)
         .into_iter()
         .flatten()
     {

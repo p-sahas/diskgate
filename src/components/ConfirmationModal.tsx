@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { File, Folder, X } from "lucide-react";
-import type { DeleteMode, StagedItem } from "../types/diskgate";
+import type { CleanupProgress, DeleteMode, StagedItem } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
 
 export interface ConfirmExecuteOptions {
@@ -14,6 +14,7 @@ interface ConfirmationModalProps {
   open: boolean;
   items: StagedItem[];
   executing: boolean;
+  progress: CleanupProgress | null;
   errorMessage: string | null;
   onCancel: () => void;
   onConfirmExecute: (options: ConfirmExecuteOptions) => void;
@@ -23,6 +24,7 @@ export function ConfirmationModal({
   open,
   items,
   executing,
+  progress,
   errorMessage,
   onCancel,
   onConfirmExecute,
@@ -184,6 +186,45 @@ export function ConfirmationModal({
             })}
           </div>
 
+          {executing && (
+            <div className="space-y-2 rounded-lg border border-zinc-700 bg-[#0b0b0d] p-3.5 text-xs">
+              <div className="flex items-center justify-between text-zinc-200 tabular-nums">
+                <span className="font-medium">
+                  {isForceMode
+                    ? "Force deleting items…"
+                    : "Moving items to Recycle Bin…"}
+                </span>
+                <span className="font-mono text-zinc-400">
+                  {progress
+                    ? `${Math.min(progress.completed + 1, progress.total)} / ${progress.total}`
+                    : `1 / ${items.length}`}
+                </span>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    isForceMode ? "bg-rose-500" : "bg-zinc-200"
+                  }`}
+                  style={{
+                    width: `${
+                      progress && progress.total > 0
+                        ? Math.max(
+                            8,
+                            Math.round((progress.completed / progress.total) * 100)
+                          )
+                        : 15
+                    }%`,
+                  }}
+                />
+              </div>
+              {progress?.current_path && (
+                <div className="truncate font-mono text-[11px] text-zinc-500">
+                  {progress.current_path}
+                </div>
+              )}
+            </div>
+          )}
+
           {errorMessage && (
             <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
               {errorMessage}
@@ -213,7 +254,7 @@ export function ConfirmationModal({
               checked={checked}
               disabled={executing}
               onChange={(e) => setChecked(e.target.checked)}
-              className="mt-0.5 h-3.5 w-3.5 accent-zinc-200"
+              className="mt-0.5 h-4 w-4 accent-zinc-200"
             />
             <span>
               I have reviewed every exact full path above and confirm processing{" "}
@@ -237,7 +278,7 @@ export function ConfirmationModal({
                   checked={forceConfirmed}
                   disabled={executing}
                   onChange={(e) => setForceConfirmed(e.target.checked)}
-                  className="mt-0.5 h-3.5 w-3.5 accent-rose-400"
+                  className="mt-0.5 h-4 w-4 accent-rose-400"
                 />
                 <span>
                   I understand permanent deletion is irreversible and explicitly opt
@@ -251,7 +292,7 @@ export function ConfirmationModal({
                   checked={scheduleRebootIfLocked}
                   disabled={executing}
                   onChange={(e) => setScheduleRebootIfLocked(e.target.checked)}
-                  className="mt-0.5 h-3.5 w-3.5 accent-rose-400"
+                  className="mt-0.5 h-4 w-4 accent-rose-400"
                 />
                 <span>
                   If locked by another process, schedule deletion on next reboot
@@ -282,7 +323,7 @@ export function ConfirmationModal({
             type="button"
             onClick={onCancel}
             disabled={executing}
-            className="rounded-md border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            className="rounded-md border border-zinc-700 bg-zinc-900 px-4 py-2 text-[13px] font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
           >
             Cancel
           </button>
@@ -297,7 +338,7 @@ export function ConfirmationModal({
               })
             }
             disabled={!canSubmit}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold disabled:opacity-40 ${
+            className={`rounded-md px-4 py-2 text-[13px] font-semibold disabled:opacity-40 ${
               isForceMode
                 ? "bg-rose-600 text-white hover:bg-rose-500"
                 : "bg-zinc-100 text-zinc-950 hover:bg-white"

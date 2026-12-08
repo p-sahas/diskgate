@@ -150,6 +150,13 @@ export interface CleanupReport {
   outcomes: CleanupItemOutcome[];
 }
 
+export interface CleanupProgress {
+  completed: number;
+  total: number;
+  current_path: string;
+  mode: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
@@ -376,4 +383,56 @@ export interface DuplicateProgress {
   total_candidates: number;
   bytes_hashed: number;
   elapsed_ms: number;
+}
+
+export type SimilarMode =
+  | "exact"
+  | "similar_images"
+  | "similar_names"
+  | "similar_text";
+
+export interface SimilarFileEntry {
+  path: string;
+  name: string;
+  size: number;
+  modified_at: number | null;
+  similarity_percent: number;
+  detail: string | null;
+  is_protected: boolean;
+  is_git_repo: boolean;
+  protection_reason: string | null;
+}
+
+export interface SimilarGroup {
+  id: string;
+  mode: string;
+  reason: string;
+  avg_similarity: number;
+  potential_savings_bytes: number;
+  files: SimilarFileEntry[];
+}
+
+export interface SimilarScanResult {
+  roots: string[];
+  mode: string;
+  min_size_bytes: number;
+  similarity_threshold: number;
+  files_examined: number;
+  candidates_analyzed: number;
+  total_savings_bytes: number;
+  duration_ms: number;
+  groups: SimilarGroup[];
+}
+
+export interface SimilarScanOptions {
+  paths: string[];
+  mode: Exclude<SimilarMode, "exact">;
+  min_size_bytes: number;
+  similarity_threshold: number;
+  skip_system_dirs: boolean;
+}
+
+export interface AppMeta {
+  version: string;
+  is_elevated: boolean;
 }

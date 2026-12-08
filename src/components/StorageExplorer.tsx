@@ -192,7 +192,7 @@ export function StorageExplorer({
             value={effectiveDrive}
             onChange={(e) => setSelectedDrive(e.target.value)}
             disabled={isScanning}
-            className="rounded-md border border-zinc-800 bg-[#0b0b0d] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-zinc-600 focus:outline-none"
+            className="h-9 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 text-[13px] text-zinc-200 focus:border-zinc-600 focus:outline-none"
           >
             {drives.map((d) => (
               <option key={d.mount_point} value={d.mount_point}>
@@ -205,7 +205,7 @@ export function StorageExplorer({
             <button
               type="button"
               onClick={() => onScanPath(effectiveDrive)}
-              className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white"
+              className="h-9 rounded-md bg-zinc-100 px-4 text-[13px] font-semibold text-zinc-950 hover:bg-white"
             >
               Scan
             </button>
@@ -213,7 +213,7 @@ export function StorageExplorer({
             <button
               type="button"
               onClick={onCancelScan}
-              className="rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+              className="h-9 rounded-md bg-rose-600 px-4 text-[13px] font-semibold text-white hover:bg-rose-500"
             >
               Cancel
             </button>
@@ -223,39 +223,33 @@ export function StorageExplorer({
             type="button"
             onClick={() => void onPickFolder()}
             disabled={isScanning}
-            className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+            className="h-9 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
           >
             Browse…
           </button>
 
           {!isScanning && scanSummary?.root_path && (
-            <>
-              {currentListing?.current_path && (
-                <button
-                  type="button"
-                  onClick={() => onRefreshFolder(currentListing.current_path)}
-                  className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-                >
-                  Refresh Folder
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onScanPath(scanSummary.root_path)}
-                className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-              >
-                Rescan All
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={() =>
+                onRefreshFolder(
+                  currentListing?.current_path ?? scanSummary.root_path
+                )
+              }
+              title="Refresh current folder (or full rescan via Scan)"
+              className="h-9 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              Refresh
+            </button>
           )}
 
           <button
             type="button"
             onClick={onOpenConfirmModal}
             disabled={stagedCount === 0}
-            className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:border disabled:border-zinc-800 disabled:bg-zinc-900 disabled:text-zinc-600"
+            className="inline-flex h-9 items-center gap-1.5 rounded-md bg-rose-600 px-3.5 text-[13px] font-semibold text-white hover:bg-rose-500 disabled:border disabled:border-zinc-800 disabled:bg-zinc-900 disabled:text-zinc-600"
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-4 w-4" />
             {stagedCount > 0 ? `Delete (${stagedCount})…` : "Delete"}
           </button>
         </div>
@@ -265,7 +259,7 @@ export function StorageExplorer({
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
           placeholder="Filter items…"
-          className="w-48 rounded-md border border-zinc-800 bg-[#0b0b0d] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
+          className="h-9 w-52 rounded-md border border-zinc-800 bg-[#0b0b0d] px-3 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
         />
       </div>
 
@@ -465,7 +459,7 @@ export function StorageExplorer({
                             staged ? "bg-zinc-800/45" : ""
                           }`}
                         >
-                          <td className="px-3 py-1.5 text-center">
+                          <td className="px-3 py-2 text-center">
                             <input
                               type="checkbox"
                               checked={staged}
@@ -476,10 +470,10 @@ export function StorageExplorer({
                                   : "Add to Review Queue"
                               }
                               onChange={() => stageFolderEntry(entry)}
-                              className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
+                              className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
                             />
                           </td>
-                          <td className="max-w-md px-3 py-1.5">
+                          <td className="max-w-md px-3 py-2">
                             {entry.is_dir ? (
                               <button
                                 type="button"
@@ -543,9 +537,9 @@ export function StorageExplorer({
                                 type="button"
                                 title="Open in File Explorer"
                                 onClick={() => void handleReveal(entry.path)}
-                                className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                                className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                               >
-                                <ExternalLink className="h-3.5 w-3.5" />
+                                <ExternalLink className="h-4 w-4" />
                               </button>
                               <button
                                 type="button"
@@ -565,9 +559,9 @@ export function StorageExplorer({
                                     is_git_repo: entry.is_git_repo,
                                   })
                                 }
-                                className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                                className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                <Trash2 className="h-4 w-4" />
                               </button>
                             </div>
                           </td>
@@ -601,7 +595,7 @@ export function StorageExplorer({
                           staged ? "bg-zinc-800/45" : ""
                         }`}
                       >
-                        <td className="px-3 py-1.5 text-center">
+                        <td className="px-3 py-2 text-center">
                           <input
                             type="checkbox"
                             checked={staged}
@@ -612,7 +606,7 @@ export function StorageExplorer({
                                 : "Add to Review Queue"
                             }
                             onChange={() => stageLargestFile(file)}
-                            className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
+                            className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
                           />
                         </td>
                         <td className="px-3 py-1.5 text-right font-mono text-xs text-zinc-500 tabular-nums">
@@ -655,9 +649,9 @@ export function StorageExplorer({
                               type="button"
                               title="Open in File Explorer"
                               onClick={() => void handleReveal(file.path)}
-                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                              className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                             >
-                              <ExternalLink className="h-3.5 w-3.5" />
+                              <ExternalLink className="h-4 w-4" />
                             </button>
                             <button
                               type="button"
@@ -677,9 +671,9 @@ export function StorageExplorer({
                                   is_git_repo: file.is_git_repo,
                                 })
                               }
-                              className="rounded p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                              className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Trash2 className="h-4 w-4" />
                             </button>
                           </div>
                         </td>

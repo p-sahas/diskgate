@@ -63,4 +63,5 @@ $RECYCLE.BIN/
 # --- Local-only agent scratch files & kickoff prompts ---
 .agents/local/
 .antigravity/cache/
+.github/modernize/
 ANTIGRAVITY_PROMPTS.md
