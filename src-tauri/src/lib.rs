@@ -28,6 +28,7 @@ pub fn run() {
             commands::get_folder_children,
             commands::refresh_scanned_folder,
             commands::preview_path_safety,
+            commands::check_staged_git_repos,
             commands::execute_cleanup_plan,
             commands::get_audit_log,
             commands::get_audit_log_path,

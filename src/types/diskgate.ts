@@ -19,6 +19,8 @@ export interface DriveInfo {
   used_bytes: number;
   usage_percent: number;
   is_removable: boolean;
+  recycle_bin_max_bytes: number | null;
+  recycle_bin_disabled: boolean;
 }
 
 export interface ScanProgress {
@@ -137,6 +139,8 @@ export interface CleanupItemOutcome {
   status: string;
   error: string | null;
   timestamp: string;
+  is_dir?: boolean;
+  failure_code?: string | null;
 }
 
 export interface CleanupReport {

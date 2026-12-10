@@ -295,6 +295,69 @@ fn directory_contains_git(dir: &Path) -> Result<bool, AppError> {
     Ok(false)
 }
 
+/// Fast bounded preflight check returning which directory paths in `paths` contain a `.git` repo
+/// (up to depth 6 / 25,000 entries per folder so huge caches never stall the confirmation dialog).
+pub fn find_git_containing_paths(paths: &[String]) -> Vec<String> {
+    const MAX_PREFLIGHT_DEPTH: usize = 6;
+    const MAX_PREFLIGHT_ENTRIES: usize = 25_000;
+
+    let mut matched = Vec::new();
+    for raw in paths {
+        let raw_path = Path::new(raw);
+        let lookup = match std::fs::symlink_metadata(raw_path) {
+            Ok(m) if m.is_dir() => Some(raw_path.to_path_buf()),
+            Ok(_) => None,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    to_windows_verbatim_path(raw).filter(|vp| {
+                        std::fs::symlink_metadata(vp)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            }
+        };
+
+        let Some(dir) = lookup else {
+            continue;
+        };
+
+        if dir.join(".git").exists() {
+            matched.push(raw.clone());
+            continue;
+        }
+
+        let mut found_git = false;
+        for entry_res in WalkDir::new(&dir)
+            .follow_links(false)
+            .skip_hidden(false)
+            .max_depth(MAX_PREFLIGHT_DEPTH)
+            .parallelism(jwalk::Parallelism::Serial)
+            .into_iter()
+            .take(MAX_PREFLIGHT_ENTRIES)
+        {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(".git") {
+                found_git = true;
+                break;
+            }
+        }
+
+        if found_git {
+            matched.push(raw.clone());
+        }
+    }
+
+    matched
+}
+
 /// Checks ancestors and target for symlinks/junctions, ensuring none resolve into a protected path
 /// or fail to resolve (dangling reparse point).
 fn verify_no_unsafe_reparse_points(path: &Path) -> Result<(), AppError> {
@@ -749,6 +812,26 @@ mod tests {
         // Even with override, the .git folder itself remains strictly protected
         let git_direct = validate_path_for_deletion(&nested_git, &override_opts);
         assert!(matches!(git_direct, Err(AppError::SafetyViolation { .. })));
+    }
+
+    #[test]
+    fn finds_nested_git_repos_for_preflight() {
+        let tmp = TempDir::new().unwrap();
+        let with_nested = tmp.path().join("IntelliJIdea2025.3");
+        let nested_git = with_nested.join("settingsSync").join(".git");
+        fs::create_dir_all(&nested_git).unwrap();
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let plain_dir = tmp.path().join("PlainFolder");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(plain_dir.join("notes.txt"), "clean").unwrap();
+
+        let input = vec![
+            with_nested.to_string_lossy().to_string(),
+            plain_dir.to_string_lossy().to_string(),
+        ];
+        let found = find_git_containing_paths(&input);
+        assert_eq!(found, vec![with_nested.to_string_lossy().to_string()]);
     }
 
     #[test]

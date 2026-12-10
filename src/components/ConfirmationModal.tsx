@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
-import { File, Folder, Minus, X } from "lucide-react";
-import type { CleanupProgress, DeleteMode, StagedItem } from "../types/diskgate";
+import { AlertTriangle, File, Folder, Minus, X } from "lucide-react";
+import type {
+  CleanupProgress,
+  DeleteMode,
+  DriveInfo,
+  StagedItem,
+} from "../types/diskgate";
 import { formatBytes } from "../lib/format";
+import { checkStagedGitRepos } from "../lib/tauri";
 
 export interface ConfirmExecuteOptions {
   allowGitOverride: boolean;
@@ -14,6 +20,8 @@ interface ConfirmationModalProps {
   open: boolean;
   minimized: boolean;
   items: StagedItem[];
+  drives: DriveInfo[];
+  initialDeleteMode?: DeleteMode;
   executing: boolean;
   progress: CleanupProgress | null;
   errorMessage: string | null;
@@ -26,6 +34,8 @@ export function ConfirmationModal({
   open,
   minimized,
   items,
+  drives,
+  initialDeleteMode = "recycle_bin",
   executing,
   progress,
   errorMessage,
@@ -39,17 +49,57 @@ export function ConfirmationModal({
   const [forceConfirmed, setForceConfirmed] = useState(false);
   const [forceTyped, setForceTyped] = useState("");
   const [scheduleRebootIfLocked, setScheduleRebootIfLocked] = useState(false);
+  const [detectedGitPaths, setDetectedGitPaths] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [checkingGit, setCheckingGit] = useState(false);
 
   useEffect(() => {
     if (open) {
       setChecked(false);
       setAllowGitOverride(false);
-      setDeleteMode("recycle_bin");
+      setDeleteMode(initialDeleteMode);
       setForceConfirmed(false);
       setForceTyped("");
       setScheduleRebootIfLocked(false);
     }
-  }, [open]);
+  }, [open, initialDeleteMode]);
+
+  useEffect(() => {
+    if (!open || executing || items.length === 0) {
+      setCheckingGit(false);
+      if (!open) {
+        setDetectedGitPaths(new Set());
+      }
+      return;
+    }
+
+    const dirPaths = items.filter((i) => i.is_dir).map((i) => i.path);
+    if (dirPaths.length === 0) {
+      setDetectedGitPaths(new Set());
+      setCheckingGit(false);
+      return;
+    }
+
+    let active = true;
+    setCheckingGit(true);
+    void checkStagedGitRepos(dirPaths)
+      .then((matched) => {
+        if (!active) return;
+        setDetectedGitPaths(new Set(matched.map((p) => p.toLowerCase())));
+      })
+      .catch(() => {
+        if (!active) return;
+        setDetectedGitPaths(new Set());
+      })
+      .finally(() => {
+        if (active) setCheckingGit(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [open, executing, items]);
 
   useEffect(() => {
     if (!open || minimized) return;
@@ -70,14 +120,57 @@ export function ConfirmationModal({
   if (!open || minimized) return null;
 
   const totalBytes = items.reduce((acc, item) => acc + item.size, 0);
-  const hasGitItems = items.some(
-    (item) => Boolean(item.is_git_repo) || /(?:^|\\)\.git(?:\\|$)/i.test(item.path)
-  );
+  const isItemGit = (item: StagedItem) =>
+    Boolean(item.is_git_repo) ||
+    /(?:^|\\)\.git(?:\\|$)/i.test(item.path) ||
+    detectedGitPaths.has(item.path.toLowerCase());
+
+  const hasGitItems = items.some(isItemGit);
   const isForceMode = deleteMode === "force_permanent";
   const forcePhraseValid = forceTyped.trim() === "DELETE";
 
+  const recycleBinWarnings: string[] = [];
+  if (!isForceMode && items.length > 0) {
+    const bytesByDrive = new Map<string, number>();
+    for (const item of items) {
+      const m = /^([a-zA-Z]):[\\/]/.exec(item.path);
+      if (!m) continue;
+      const root = `${m[1].toUpperCase()}:\\`;
+      bytesByDrive.set(root, (bytesByDrive.get(root) ?? 0) + item.size);
+    }
+
+    for (const [root, driveTotal] of bytesByDrive.entries()) {
+      const matched = drives.find(
+        (d) => d.mount_point.toUpperCase() === root
+      );
+      const label = root.slice(0, 2);
+      if (matched?.recycle_bin_disabled) {
+        recycleBinWarnings.push(
+          `Recycle Bin is disabled on ${label}. Recycle Bin deletion will fail unless switched to Force Delete.`
+        );
+      } else if (
+        matched &&
+        matched.recycle_bin_max_bytes !== null &&
+        matched.recycle_bin_max_bytes > 0 &&
+        driveTotal > matched.recycle_bin_max_bytes
+      ) {
+        recycleBinWarnings.push(
+          `Staged items on ${label} (${formatBytes(driveTotal)}) exceed the Recycle Bin capacity limit (${formatBytes(matched.recycle_bin_max_bytes)}).`
+        );
+      } else if (
+        (!matched || matched.recycle_bin_max_bytes === null) &&
+        driveTotal >= 4 * 1024 * 1024 * 1024
+      ) {
+        recycleBinWarnings.push(
+          `Staged items on ${label} total ${formatBytes(driveTotal)}, which may exceed the Windows Recycle Bin size limit.`
+        );
+      }
+    }
+  }
+
   const canSubmit =
     !executing &&
+    !checkingGit &&
     items.length > 0 &&
     checked &&
     (!hasGitItems || allowGitOverride) &&
@@ -190,11 +283,36 @@ export function ConfirmationModal({
             </label>
           </div>
 
+          {!isForceMode && recycleBinWarnings.length > 0 && (
+            <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-100">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-amber-200">
+                    Recycle Bin Capacity Warning
+                  </div>
+                  {recycleBinWarnings.map((w) => (
+                    <div key={w} className="text-amber-100/90">
+                      {w}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              {!executing && (
+                <button
+                  type="button"
+                  onClick={() => setDeleteMode("force_permanent")}
+                  className="shrink-0 rounded-md border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  Switch to Force Delete
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="max-h-52 divide-y divide-zinc-800/80 overflow-y-auto rounded-lg border border-zinc-800 bg-[#0b0b0d]">
             {items.map((item) => {
-              const isGit =
-                Boolean(item.is_git_repo) ||
-                /(?:^|\\)\.git(?:\\|$)/i.test(item.path);
+              const isGit = isItemGit(item);
               return (
                 <div
                   key={item.path}
@@ -265,6 +383,12 @@ export function ConfirmationModal({
           {errorMessage && (
             <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
               {errorMessage}
+            </div>
+          )}
+
+          {checkingGit && !hasGitItems && (
+            <div className="rounded border border-zinc-800 bg-[#0b0b0d] px-3 py-2 text-xs text-zinc-400">
+              Checking folders for nested .git repositories…
             </div>
           )}
 

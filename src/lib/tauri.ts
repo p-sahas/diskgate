@@ -69,6 +69,10 @@ export async function previewPathSafety(path: string): Promise<PathSafetyStatus>
   return invoke<PathSafetyStatus>("preview_path_safety", { path });
 }
 
+export async function checkStagedGitRepos(paths: string[]): Promise<string[]> {
+  return invoke<string[]>("check_staged_git_repos", { paths });
+}
+
 export async function executeCleanupPlan(plan: CleanupPlan): Promise<CleanupReport> {
   return invoke<CleanupReport>("execute_cleanup_plan", { plan });
 }

@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { ExternalLink, File, Folder, X } from "lucide-react";
-import type { CleanupReport, StagedItem } from "../types/diskgate";
+import type {
+  CleanupItemOutcome,
+  CleanupReport,
+  StagedItem,
+} from "../types/diskgate";
 import { formatBytes } from "../lib/format";
 import { extractErrorMessage, revealInExplorer } from "../lib/tauri";
 
@@ -10,6 +14,8 @@ interface ReviewQueueProps {
   onRemoveItem: (path: string) => void;
   onClearQueue: () => void;
   onOpenConfirmModal: () => void;
+  onRetryFailedForceDelete: (outcomes: CleanupItemOutcome[]) => void;
+  onRetryBlockedGitOverride: (outcomes: CleanupItemOutcome[]) => void;
   onGoToAuditLog: () => void;
 }
 
@@ -19,10 +25,21 @@ export function ReviewQueue({
   onRemoveItem,
   onClearQueue,
   onOpenConfirmModal,
+  onRetryFailedForceDelete,
+  onRetryBlockedGitOverride,
   onGoToAuditLog,
 }: ReviewQueueProps) {
   const [error, setError] = useState<string | null>(null);
   const totalBytes = items.reduce((acc, item) => acc + item.size, 0);
+  const retryableFailures = (lastReport?.outcomes ?? []).filter(
+    (o) => o.status === "failed" && o.failure_code !== "path_not_found"
+  );
+  const gitBlockedOutcomes = (lastReport?.outcomes ?? []).filter(
+    (o) =>
+      o.status === "blocked" &&
+      (o.failure_code === "git_protected" ||
+        Boolean(o.error?.includes("Directory contains a .git repository")))
+  );
 
   const handleReveal = async (targetPath: string) => {
     setError(null);
@@ -82,16 +99,36 @@ export function ReviewQueue({
               </span>{" "}
               freed
             </div>
-            <button
-              type="button"
-              onClick={onGoToAuditLog}
-              className="rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
-            >
-              View Audit Log
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {gitBlockedOutcomes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onRetryBlockedGitOverride(gitBlockedOutcomes)}
+                  className="rounded border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                >
+                  Override &amp; Retry {gitBlockedOutcomes.length} .git Item(s)…
+                </button>
+              )}
+              {retryableFailures.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onRetryFailedForceDelete(retryableFailures)}
+                  className="rounded border border-rose-500/50 bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  Retry {retryableFailures.length} Failed with Force Delete…
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onGoToAuditLog}
+                className="rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                View Audit Log
+              </button>
+            </div>
           </div>
           {lastReport.outcomes.some((o) => o.error) && (
-            <div className="mt-2 space-y-1 border-t border-zinc-800 pt-2 text-rose-300">
+            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto border-t border-zinc-800 pt-2 text-rose-300">
               {lastReport.outcomes
                 .filter((o) => o.error)
                 .map((o) => (

@@ -200,43 +200,44 @@ struct AuditWriteCtx<'a> {
     audit_log_path: &'a Path,
     plan_id: &'a str,
     action: &'a str,
+    outcomes: Vec<CleanupItemOutcome>,
+}
+
+struct RecordOutcome<'a> {
+    idx: usize,
+    item: &'a CleanupItem,
+    size_bytes: u64,
+    status: &'a str,
+    error: Option<String>,
+    failure_code: Option<&'a str>,
 }
 
 impl<'a> AuditWriteCtx<'a> {
-    fn record(
-        &self,
-        outcomes: &mut Vec<CleanupItemOutcome>,
-        idx: usize,
-        item: &CleanupItem,
-        size_bytes: u64,
-        status: &str,
-        error: Option<String>,
-        failure_code: Option<&str>,
-    ) -> Result<(), AppError> {
+    fn record(&mut self, rec: RecordOutcome<'_>) -> Result<(), AppError> {
         let ts = Utc::now().to_rfc3339();
-        let entry_id = format!("{}-{}", self.plan_id, idx);
+        let entry_id = format!("{}-{}", self.plan_id, rec.idx);
         let outcome = CleanupItemOutcome {
-            path: item.path.clone(),
-            size_bytes,
-            status: status.to_string(),
-            error: error.clone(),
+            path: rec.item.path.clone(),
+            size_bytes: rec.size_bytes,
+            status: rec.status.to_string(),
+            error: rec.error.clone(),
             timestamp: ts.clone(),
-            is_dir: item.is_dir,
-            failure_code: failure_code.map(str::to_string),
+            is_dir: rec.item.is_dir,
+            failure_code: rec.failure_code.map(str::to_string),
         };
         let log_entry = AuditLogEntry {
             id: entry_id,
             timestamp: ts,
             plan_id: self.plan_id.to_string(),
             action: self.action.to_string(),
-            path: item.path.clone(),
-            size_bytes,
-            status: status.to_string(),
-            error,
-            source: item.source.clone(),
+            path: rec.item.path.clone(),
+            size_bytes: rec.size_bytes,
+            status: rec.status.to_string(),
+            error: rec.error,
+            source: rec.item.source.clone(),
         };
         append_audit_entry(self.audit_log_path, &log_entry)?;
-        outcomes.push(outcome);
+        self.outcomes.push(outcome);
         Ok(())
     }
 }
@@ -379,10 +380,12 @@ where
     } else {
         "recycle_bin"
     };
-    let audit_ctx = AuditWriteCtx {
+    let total_items = plan.items.len();
+    let mut audit_ctx = AuditWriteCtx {
         audit_log_path,
         plan_id: &plan_id,
         action: action_name,
+        outcomes: Vec::with_capacity(total_items),
     };
 
     let guard_opts = GuardOptions {
@@ -398,8 +401,6 @@ where
         .collect();
 
     let mut seen_paths = HashSet::new();
-    let total_items = plan.items.len();
-    let mut outcomes = Vec::with_capacity(total_items);
     let mut succeeded = 0usize;
     let mut blocked = 0usize;
     let mut failed = 0usize;
@@ -425,41 +426,43 @@ where
             Ok(v) => v,
             Err(AppError::SafetyViolation { reason, .. }) => {
                 blocked += 1;
-                audit_ctx.record(
-                    &mut outcomes,
+                let code = if reason.contains("Directory contains a .git repository") {
+                    "git_protected"
+                } else {
+                    "blocked"
+                };
+                audit_ctx.record(RecordOutcome {
                     idx,
                     item,
-                    0,
-                    "blocked",
-                    Some(reason),
-                    Some("blocked"),
-                )?;
+                    size_bytes: 0,
+                    status: "blocked",
+                    error: Some(reason),
+                    failure_code: Some(code),
+                })?;
                 continue;
             }
             Err(AppError::NotFound(p)) => {
                 failed += 1;
-                audit_ctx.record(
-                    &mut outcomes,
+                audit_ctx.record(RecordOutcome {
                     idx,
                     item,
-                    0,
-                    "failed",
-                    Some(AppError::NotFound(p).to_string()),
-                    Some("path_not_found"),
-                )?;
+                    size_bytes: 0,
+                    status: "failed",
+                    error: Some(AppError::NotFound(p).to_string()),
+                    failure_code: Some("path_not_found"),
+                })?;
                 continue;
             }
             Err(err) => {
                 failed += 1;
-                audit_ctx.record(
-                    &mut outcomes,
+                audit_ctx.record(RecordOutcome {
                     idx,
                     item,
-                    0,
-                    "failed",
-                    Some(err.to_string()),
-                    Some("io_error"),
-                )?;
+                    size_bytes: 0,
+                    status: "failed",
+                    error: Some(err.to_string()),
+                    failure_code: Some("io_error"),
+                })?;
                 continue;
             }
         };
@@ -479,61 +482,57 @@ where
                 Ok(()) => {
                     succeeded += 1;
                     bytes_freed = bytes_freed.saturating_add(size_bytes);
-                    audit_ctx.record(
-                        &mut outcomes,
+                    audit_ctx.record(RecordOutcome {
                         idx,
                         item,
                         size_bytes,
-                        "permanently_deleted",
-                        None,
-                        None,
-                    )?;
+                        status: "permanently_deleted",
+                        error: None,
+                        failure_code: None,
+                    })?;
                 }
                 Err(err) if plan.schedule_reboot_if_locked => {
                     match schedule_delete_on_reboot(&validated.trash_path) {
                         Ok(()) => {
                             succeeded += 1;
-                            audit_ctx.record(
-                                &mut outcomes,
+                            audit_ctx.record(RecordOutcome {
                                 idx,
                                 item,
-                                0,
-                                "scheduled_delete_on_reboot",
-                                Some(format!(
+                                size_bytes: 0,
+                                status: "scheduled_delete_on_reboot",
+                                error: Some(format!(
                                     "Locked right now ({}); scheduled deletion on next reboot",
                                     err
                                 )),
-                                None,
-                            )?;
+                                failure_code: None,
+                            })?;
                         }
                         Err(reboot_err) => {
                             failed += 1;
-                            audit_ctx.record(
-                                &mut outcomes,
+                            audit_ctx.record(RecordOutcome {
                                 idx,
                                 item,
-                                0,
-                                "failed",
-                                Some(format!(
+                                size_bytes: 0,
+                                status: "failed",
+                                error: Some(format!(
                                     "Force delete failed ({}); reboot schedule failed ({})",
                                     err, reboot_err
                                 )),
-                                Some("force_delete_failed"),
-                            )?;
+                                failure_code: Some("force_delete_failed"),
+                            })?;
                         }
                     }
                 }
                 Err(err) => {
                     failed += 1;
-                    audit_ctx.record(
-                        &mut outcomes,
+                    audit_ctx.record(RecordOutcome {
                         idx,
                         item,
-                        0,
-                        "failed",
-                        Some(err.to_string()),
-                        Some("force_delete_failed"),
-                    )?;
+                        size_bytes: 0,
+                        status: "failed",
+                        error: Some(err.to_string()),
+                        failure_code: Some("force_delete_failed"),
+                    })?;
                 }
             }
         } else {
@@ -561,49 +560,47 @@ where
 
             if let Some(msg) = recycle_preflight_err {
                 failed += 1;
-                audit_ctx.record(
-                    &mut outcomes,
+                audit_ctx.record(RecordOutcome {
                     idx,
                     item,
-                    0,
-                    "failed",
-                    Some(msg),
-                    Some("recycle_bin_too_large"),
-                )?;
+                    size_bytes: 0,
+                    status: "failed",
+                    error: Some(msg),
+                    failure_code: Some("recycle_bin_too_large"),
+                })?;
             } else {
                 match trash::delete(&validated.trash_path) {
                     Ok(()) => {
                         succeeded += 1;
                         bytes_freed = bytes_freed.saturating_add(size_bytes);
-                        audit_ctx.record(
-                            &mut outcomes,
+                        audit_ctx.record(RecordOutcome {
                             idx,
                             item,
                             size_bytes,
-                            "moved_to_recycle_bin",
-                            None,
-                            None,
-                        )?;
+                            status: "moved_to_recycle_bin",
+                            error: None,
+                            failure_code: None,
+                        })?;
                     }
                     Err(err) => {
                         failed += 1;
                         let (code, msg) =
                             classify_trash_error(&err.to_string(), &validated.trash_path);
-                        audit_ctx.record(
-                            &mut outcomes,
+                        audit_ctx.record(RecordOutcome {
                             idx,
                             item,
-                            0,
-                            "failed",
-                            Some(msg),
-                            Some(code),
-                        )?;
+                            size_bytes: 0,
+                            status: "failed",
+                            error: Some(msg),
+                            failure_code: Some(code),
+                        })?;
                     }
                 }
             }
         }
     }
 
+    let outcomes = audit_ctx.outcomes;
     let total_requested = outcomes.len();
 
     on_progress(CleanupProgress {
@@ -895,5 +892,38 @@ mod tests {
 
         let (code4, _) = classify_trash_error("Sharing violation", normal);
         assert_eq!(code4, "trash_error");
+    }
+
+    #[test]
+    fn blocks_nested_git_repo_with_git_protected_failure_code() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+        let ide_dir = tmp.path().join("IntelliJIdea2025.3");
+        let settings_git = ide_dir.join("settingsSync").join(".git");
+        fs::create_dir_all(&settings_git).unwrap();
+        fs::write(settings_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let plan = CleanupPlan {
+            items: vec![CleanupItem {
+                path: ide_dir.to_string_lossy().to_string(),
+                expected_size_bytes: 100,
+                is_dir: true,
+                source: "storage_explorer".to_string(),
+            }],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "recycle_bin".to_string(),
+            force_confirmed: false,
+            schedule_reboot_if_locked: false,
+        };
+
+        let report = execute_cleanup_plan(plan, &audit_path).unwrap();
+        assert_eq!(report.blocked, 1);
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.outcomes[0].status, "blocked");
+        assert_eq!(
+            report.outcomes[0].failure_code.as_deref(),
+            Some("git_protected")
+        );
     }
 }

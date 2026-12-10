@@ -26,7 +26,9 @@ use crate::safety::executor::{
     default_audit_log_path, execute_cleanup_plan_with_progress, read_audit_log, AuditLogEntry,
     CleanupPlan, CleanupReport, CleanupState,
 };
-use crate::safety::guard::{preview_path_status, PathSafetyStatus};
+use crate::safety::guard::{
+    find_git_containing_paths, preview_path_status, PathSafetyStatus,
+};
 use crate::scanner::{
     get_children, list_drives, refresh_subtree, scan_directory, DriveInfo, FolderListing,
     RefreshFolderResult, ScanSummary, ScannerState,
@@ -167,6 +169,13 @@ pub async fn preview_path_safety(path: String) -> Result<PathSafetyStatus, AppEr
     tauri::async_runtime::spawn_blocking(move || preview_path_status(std::path::Path::new(&path)))
         .await
         .map_err(|e| AppError::Internal(format!("Safety preview failed: {}", e)))
+}
+
+#[tauri::command]
+pub async fn check_staged_git_repos(paths: Vec<String>) -> Result<Vec<String>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || find_git_containing_paths(&paths))
+        .await
+        .map_err(|e| AppError::Internal(format!("Git repository preflight failed: {}", e)))
 }
 
 #[tauri::command]

@@ -34,6 +34,7 @@ import {
 import type {
   AppMeta,
   AuditLogEntry,
+  CleanupItemOutcome,
   CleanupProgress,
   CleanupReport,
   DeleteMode,
@@ -84,6 +85,8 @@ export function App() {
 
   const [stagedItems, setStagedItems] = useState<StagedItem[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmInitialMode, setConfirmInitialMode] =
+    useState<DeleteMode>("recycle_bin");
   const [confirmMinimized, setConfirmMinimized] = useState(false);
   const confirmMinimizedRef = useRef(false);
   confirmMinimizedRef.current = confirmMinimized;
@@ -374,6 +377,7 @@ export function App() {
       return;
     }
     setCleanupError(null);
+    setConfirmInitialMode("recycle_bin");
     setConfirmMinimized(false);
     setConfirmOpen(true);
   }, [executingCleanup]);
@@ -388,7 +392,69 @@ export function App() {
       });
       if (!executingCleanup) {
         setCleanupError(null);
+        setConfirmInitialMode("recycle_bin");
       }
+      setConfirmMinimized(false);
+      setConfirmOpen(true);
+    },
+    [executingCleanup]
+  );
+
+  const handleRetryFailedForceDelete = useCallback(
+    (outcomes: CleanupItemOutcome[]) => {
+      if (executingCleanup || outcomes.length === 0) return;
+      const retryItems: StagedItem[] = outcomes.map((o) => {
+        const clean = o.path.replace(/[\\/]+$/, "");
+        const baseName = clean.split(/[\\/]/).pop() || o.path;
+        return {
+          path: o.path,
+          name: baseName,
+          size: o.size_bytes,
+          is_dir: Boolean(o.is_dir),
+          source: "retry_force_delete",
+        };
+      });
+      setStagedItems((prev) => {
+        const byPath = new Map(prev.map((i) => [i.path.toLowerCase(), i]));
+        for (const item of retryItems) {
+          byPath.set(item.path.toLowerCase(), item);
+        }
+        return Array.from(byPath.values());
+      });
+      setCleanupDoneBanner(null);
+      setCleanupError(null);
+      setConfirmInitialMode("force_permanent");
+      setConfirmMinimized(false);
+      setConfirmOpen(true);
+    },
+    [executingCleanup]
+  );
+
+  const handleRetryBlockedGitOverride = useCallback(
+    (outcomes: CleanupItemOutcome[]) => {
+      if (executingCleanup || outcomes.length === 0) return;
+      const retryItems: StagedItem[] = outcomes.map((o) => {
+        const clean = o.path.replace(/[\\/]+$/, "");
+        const baseName = clean.split(/[\\/]/).pop() || o.path;
+        return {
+          path: o.path,
+          name: baseName,
+          size: o.size_bytes,
+          is_dir: true,
+          source: "retry_git_override",
+          is_git_repo: true,
+        };
+      });
+      setStagedItems((prev) => {
+        const byPath = new Map(prev.map((i) => [i.path.toLowerCase(), i]));
+        for (const item of retryItems) {
+          byPath.set(item.path.toLowerCase(), item);
+        }
+        return Array.from(byPath.values());
+      });
+      setCleanupDoneBanner(null);
+      setCleanupError(null);
+      setConfirmInitialMode("recycle_bin");
       setConfirmMinimized(false);
       setConfirmOpen(true);
     },
@@ -713,6 +779,8 @@ export function App() {
               onRemoveItem={handleRemoveStaged}
               onClearQueue={() => setStagedItems([])}
               onOpenConfirmModal={handleOpenConfirmModal}
+              onRetryFailedForceDelete={handleRetryFailedForceDelete}
+              onRetryBlockedGitOverride={handleRetryBlockedGitOverride}
               onGoToAuditLog={() => {
                 void loadAudit();
                 selectTab("audit");
@@ -736,6 +804,8 @@ export function App() {
         open={confirmOpen}
         minimized={confirmMinimized}
         items={executingCleanup ? activeDeleteItems : stagedItems}
+        drives={drives}
+        initialDeleteMode={confirmInitialMode}
         executing={executingCleanup}
         progress={cleanupProgress}
         errorMessage={cleanupError}
@@ -837,7 +907,60 @@ export function App() {
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-          <div className="mt-2.5 flex items-center justify-end gap-2">
+          <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">
+            {cleanupDoneBanner.outcomes.some(
+              (o) =>
+                o.status === "blocked" &&
+                (o.failure_code === "git_protected" ||
+                  Boolean(o.error?.includes("Directory contains a .git repository")))
+            ) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const gitBlocked = cleanupDoneBanner.outcomes.filter(
+                    (o) =>
+                      o.status === "blocked" &&
+                      (o.failure_code === "git_protected" ||
+                        Boolean(
+                          o.error?.includes("Directory contains a .git repository")
+                        ))
+                  );
+                  handleRetryBlockedGitOverride(gitBlocked);
+                }}
+                className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                Override .git (
+                {
+                  cleanupDoneBanner.outcomes.filter(
+                    (o) =>
+                      o.status === "blocked" &&
+                      (o.failure_code === "git_protected" ||
+                        Boolean(
+                          o.error?.includes("Directory contains a .git repository")
+                        ))
+                  ).length
+                }
+                )…
+              </button>
+            )}
+            {cleanupDoneBanner.outcomes.some(
+              (o) => o.status === "failed" && o.failure_code !== "path_not_found"
+            ) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const retryable = cleanupDoneBanner.outcomes.filter(
+                    (o) =>
+                      o.status === "failed" &&
+                      o.failure_code !== "path_not_found"
+                  );
+                  handleRetryFailedForceDelete(retryable);
+                }}
+                className="rounded border border-rose-500/50 bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+              >
+                Retry Failed (Force)…
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
