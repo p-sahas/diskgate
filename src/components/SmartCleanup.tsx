@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Trash2, X } from "lucide-react";
 import type {
   CleanupCandidate,
+  SmartCleanupProgress,
   SmartScanResult,
   StagedItem,
 } from "../types/diskgate";
-import { formatBytes, formatNumber } from "../lib/format";
+import { formatBytes, formatDuration, formatNumber } from "../lib/format";
 import {
+  cancelSmartCleanup,
   extractErrorMessage,
+  listenSmartCleanupProgress,
   pickFolderDialog,
   revealInExplorer,
   scanSmartCleanup,
@@ -49,10 +52,23 @@ export function SmartCleanup({
   });
   const [ignoreMinAge, setIgnoreMinAge] = useState<boolean>(true);
   const [scanning, setScanning] = useState(false);
+  const [progress, setProgress] = useState<SmartCleanupProgress | null>(null);
   const [result, setResult] = useState<SmartScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listenSmartCleanupProgress((p) => {
+      setProgress(p);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     if (!deletedBatch || deletedBatch.paths.length === 0) return;
@@ -89,6 +105,15 @@ export function SmartCleanup({
   const handleScan = async (rootsOverride?: string[]) => {
     setScanning(true);
     setError(null);
+    setProgress({
+      rules_done: 0,
+      total_rules: 0,
+      current_rule: "Initializing cleanup rules…",
+      current_path: "",
+      candidates_found: 0,
+      bytes_found: 0,
+      elapsed_ms: 0,
+    });
     try {
       const res = await scanSmartCleanup(
         rootsOverride ?? searchRoots,
@@ -99,6 +124,14 @@ export function SmartCleanup({
       setError(extractErrorMessage(err));
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    try {
+      await cancelSmartCleanup();
+    } catch (err) {
+      setError(extractErrorMessage(err));
     }
   };
 
@@ -173,14 +206,23 @@ export function SmartCleanup({
       {/* Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleScan()}
-            disabled={scanning}
-            className="h-9 rounded-md bg-zinc-100 px-4 text-[13px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-40"
-          >
-            {scanning ? "Scanning…" : "Scan Packages & Caches"}
-          </button>
+          {!scanning ? (
+            <button
+              type="button"
+              onClick={() => void handleScan()}
+              className="h-9 rounded-md bg-zinc-100 px-4 text-[13px] font-semibold text-zinc-950 hover:bg-white"
+            >
+              Scan Packages &amp; Caches
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              className="h-9 rounded-md bg-rose-600 px-4 text-[13px] font-semibold text-white hover:bg-rose-500"
+            >
+              Cancel
+            </button>
+          )}
 
           <button
             type="button"
@@ -247,6 +289,49 @@ export function SmartCleanup({
       {error && (
         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
           {error}
+        </div>
+      )}
+
+      {scanning && progress && (
+        <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-zinc-200">
+              Scanning:{" "}
+              <span className="text-zinc-400">{progress.current_rule}</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-4 font-mono text-zinc-400 tabular-nums">
+              {progress.total_rules > 0 && (
+                <span>
+                  {progress.rules_done} / {progress.total_rules} rules
+                </span>
+              )}
+              <span>{formatNumber(progress.candidates_found)} found</span>
+              <span>{formatBytes(progress.bytes_found)}</span>
+              <span>{formatDuration(progress.elapsed_ms)}</span>
+            </div>
+          </div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full bg-zinc-200 transition-all duration-150"
+              style={{
+                width: `${
+                  progress.total_rules > 0
+                    ? Math.max(
+                        6,
+                        Math.round(
+                          (progress.rules_done / progress.total_rules) * 100
+                        )
+                      )
+                    : 10
+                }%`,
+              }}
+            />
+          </div>
+          {progress.current_path && (
+            <div className="truncate font-mono text-[11px] text-zinc-500">
+              {progress.current_path}
+            </div>
+          )}
         </div>
       )}
 

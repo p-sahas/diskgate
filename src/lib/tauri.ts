@@ -24,6 +24,7 @@ import type {
   ScanSummary,
   SimilarScanOptions,
   SimilarScanResult,
+  SmartCleanupProgress,
   SmartScanResult,
   StandbyClearResult,
   StartupItem,
@@ -93,6 +94,10 @@ export async function scanSmartCleanup(
     searchRoots: searchRoots && searchRoots.length > 0 ? searchRoots : null,
     ignoreMinAge,
   });
+}
+
+export async function cancelSmartCleanup(): Promise<void> {
+  return invoke<void>("cancel_smart_cleanup");
 }
 
 // Phase 3
@@ -261,6 +266,14 @@ export async function listenScanProgress(
   handler: (progress: ScanProgress) => void
 ): Promise<UnlistenFn> {
   return listen<ScanProgress>("scan:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function listenSmartCleanupProgress(
+  handler: (progress: SmartCleanupProgress) => void
+): Promise<UnlistenFn> {
+  return listen<SmartCleanupProgress>("smart_cleanup:progress", (event) => {
     handler(event.payload);
   });
 }

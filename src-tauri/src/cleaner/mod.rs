@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 const EMBEDDED_RULES_YAML: &str = include_str!("../../../rules/cleanup_rules.yaml");
 
@@ -52,6 +54,23 @@ pub struct SmartScanResult {
     pub search_roots: Vec<String>,
     pub total_reclaimable_bytes: u64,
     pub candidates: Vec<CleanupCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartCleanupProgress {
+    pub rules_done: usize,
+    pub total_rules: usize,
+    pub current_rule: String,
+    pub current_path: String,
+    pub candidates_found: usize,
+    pub bytes_found: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Default)]
+pub struct SmartCleanupState {
+    pub cancel_flag: Arc<AtomicBool>,
+    pub is_scanning: Arc<AtomicBool>,
 }
 
 /// Expands `%ENV_VAR%` tokens using the current process environment.
@@ -229,32 +248,31 @@ fn push_candidate(
     ignore_min_age: bool,
     seen_paths: &mut HashSet<String>,
     out: &mut Vec<CleanupCandidate>,
-) {
+) -> Option<u64> {
     let display_path = strip_verbatim_prefix(&target.to_string_lossy()).replace('/', r"\");
     let norm = normalize_windows_path(&display_path);
     if norm.is_empty() || !seen_paths.insert(norm) {
-        return;
+        return None;
     }
 
     let age_days = entry_age_days(target);
     if !ignore_min_age {
         if let Some(min_days) = rule.min_age_days {
-            if let Some(age) = age_days {
-                if age < min_days {
-                    return;
-                }
-            } else {
-                return;
+            let age = age_days?;
+            if age < min_days {
+                return None;
             }
         }
     }
 
     let (size_bytes, file_count, is_dir) = compute_target_size(target);
     if size_bytes == 0 && file_count == 0 && !is_dir {
-        return;
+        return None;
     }
 
     let safety = preview_path_status(target);
+    let is_protected = !safety.allowed && !safety.is_git_repo;
+    let added_reclaimable = if is_protected { 0 } else { size_bytes };
     out.push(CleanupCandidate {
         rule_id: rule.id.clone(),
         rule_name: rule.name.clone(),
@@ -266,10 +284,11 @@ fn push_candidate(
         file_count,
         is_dir,
         age_days,
-        is_protected: !safety.allowed && !safety.is_git_repo,
+        is_protected,
         is_git_repo: safety.is_git_repo,
         protection_reason: safety.reason,
     });
+    Some(added_reclaimable)
 }
 
 /// Evaluates `rules` read-only against the local machine and provided search roots.
@@ -278,6 +297,22 @@ pub fn scan_rules_with_roots(
     search_roots: Option<Vec<String>>,
     ignore_min_age: bool,
 ) -> Result<SmartScanResult, AppError> {
+    let cancel_flag = AtomicBool::new(false);
+    scan_rules_with_progress(rules_file, search_roots, ignore_min_age, &cancel_flag, |_| {})
+}
+
+pub fn scan_rules_with_progress<F>(
+    rules_file: &CleanupRulesFile,
+    search_roots: Option<Vec<String>>,
+    ignore_min_age: bool,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<SmartScanResult, AppError>
+where
+    F: FnMut(SmartCleanupProgress),
+{
+    let started = Instant::now();
+    let mut last_emit: Instant;
     let roots: Vec<PathBuf> = match search_roots {
         Some(list) if !list.is_empty() => list
             .into_iter()
@@ -289,11 +324,53 @@ pub fn scan_rules_with_roots(
 
     let mut candidates = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut running_bytes = 0u64;
+    let total_rules = rules_file.rules.len();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4);
 
-    for rule in &rules_file.rules {
+    for (rule_idx, rule) in rules_file.rules.iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(AppError::ScanCancelled);
+        }
+
+        on_progress(SmartCleanupProgress {
+            rules_done: rule_idx,
+            total_rules,
+            current_rule: rule.name.clone(),
+            current_path: rule.paths.first().cloned().unwrap_or_default(),
+            candidates_found: candidates.len(),
+            bytes_found: running_bytes,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+        last_emit = Instant::now();
+
         for pat in &rule.paths {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(AppError::ScanCancelled);
+            }
             for target in resolve_rule_paths(pat) {
-                push_candidate(rule, &target, ignore_min_age, &mut seen_paths, &mut candidates);
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(AppError::ScanCancelled);
+                }
+                if let Some(added) =
+                    push_candidate(rule, &target, ignore_min_age, &mut seen_paths, &mut candidates)
+                {
+                    running_bytes = running_bytes.saturating_add(added);
+                }
+                if last_emit.elapsed().as_millis() >= 100 {
+                    on_progress(SmartCleanupProgress {
+                        rules_done: rule_idx,
+                        total_rules,
+                        current_rule: rule.name.clone(),
+                        current_path: strip_verbatim_prefix(&target.to_string_lossy()),
+                        candidates_found: candidates.len(),
+                        bytes_found: running_bytes,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
+                    last_emit = Instant::now();
+                }
             }
         }
 
@@ -302,11 +379,15 @@ pub fn scan_rules_with_roots(
             let sibling_req = rule.require_sibling_file.clone();
 
             for root in &roots {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(AppError::ScanCancelled);
+                }
                 let target_lower = target_name_lower.clone();
                 let walker = WalkDir::new(root)
                     .max_depth(6)
                     .follow_links(false)
                     .skip_hidden(false)
+                    .parallelism(jwalk::Parallelism::RayonNewPool(threads))
                     .process_read_dir(move |_depth, _path, _state, children| {
                         children.retain(|res| {
                             let Ok(entry) = res else {
@@ -327,18 +408,34 @@ pub fn scan_rules_with_roots(
                         }
                     });
 
-                for entry_res in walker {
+                for (walk_idx, entry_res) in walker.into_iter().enumerate() {
+                    if walk_idx % 64 == 0 && cancel_flag.load(Ordering::Relaxed) {
+                        return Err(AppError::ScanCancelled);
+                    }
                     let Ok(entry) = entry_res else {
                         continue;
                     };
                     if entry.depth == 0 || !entry.file_type().is_dir() {
                         continue;
                     }
+                    let entry_path = entry.path();
+                    if last_emit.elapsed().as_millis() >= 100 {
+                        on_progress(SmartCleanupProgress {
+                            rules_done: rule_idx,
+                            total_rules,
+                            current_rule: rule.name.clone(),
+                            current_path: strip_verbatim_prefix(&entry_path.to_string_lossy()),
+                            candidates_found: candidates.len(),
+                            bytes_found: running_bytes,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                        last_emit = Instant::now();
+                    }
+
                     let name = entry.file_name().to_string_lossy();
                     if !name.eq_ignore_ascii_case(target_dir_name) {
                         continue;
                     }
-                    let entry_path = entry.path();
                     if let Some(ref req_file) = sibling_req {
                         let has_sibling = entry_path.join(req_file).exists()
                             || entry_path
@@ -350,11 +447,29 @@ pub fn scan_rules_with_roots(
                         }
                     }
 
-                    push_candidate(rule, &entry_path, ignore_min_age, &mut seen_paths, &mut candidates);
+                    if let Some(added) = push_candidate(
+                        rule,
+                        &entry_path,
+                        ignore_min_age,
+                        &mut seen_paths,
+                        &mut candidates,
+                    ) {
+                        running_bytes = running_bytes.saturating_add(added);
+                    }
                 }
             }
         }
     }
+
+    on_progress(SmartCleanupProgress {
+        rules_done: total_rules,
+        total_rules,
+        current_rule: "Finalizing".to_string(),
+        current_path: String::new(),
+        candidates_found: candidates.len(),
+        bytes_found: running_bytes,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
 
     candidates.sort_by(|a, b| {
         b.size_bytes
@@ -373,7 +488,7 @@ pub fn scan_rules_with_roots(
         .collect();
 
     Ok(SmartScanResult {
-        rules_evaluated: rules_file.rules.len(),
+        rules_evaluated: total_rules,
         search_roots: search_root_strings,
         total_reclaimable_bytes,
         candidates,
@@ -386,6 +501,19 @@ pub fn scan_smart_cleanup(
 ) -> Result<SmartScanResult, AppError> {
     let rules_file = load_cleanup_rules()?;
     scan_rules_with_roots(&rules_file, search_roots, ignore_min_age)
+}
+
+pub fn scan_smart_cleanup_with_progress<F>(
+    search_roots: Option<Vec<String>>,
+    ignore_min_age: bool,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<SmartScanResult, AppError>
+where
+    F: FnMut(SmartCleanupProgress),
+{
+    let rules_file = load_cleanup_rules()?;
+    scan_rules_with_progress(&rules_file, search_roots, ignore_min_age, cancel_flag, on_progress)
 }
 
 #[cfg(test)]
@@ -523,5 +651,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(all_ages.candidates.len(), 1);
+    }
+
+    #[test]
+    fn smart_cleanup_emits_progress_and_respects_cancellation() {
+        let tmp = TempDir::new().unwrap();
+        let nm = tmp.path().join("app").join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(nm.join("a.js"), vec![1u8; 256]).unwrap();
+
+        let rules_file = CleanupRulesFile {
+            version: 1,
+            rules: vec![CleanupRule {
+                id: "nm".to_string(),
+                name: "node_modules".to_string(),
+                category: "dev_bloat".to_string(),
+                risk: "safe".to_string(),
+                description: "JS".to_string(),
+                paths: vec![],
+                match_dir_name: Some("node_modules".to_string()),
+                require_sibling_file: None,
+                min_age_days: None,
+            }],
+        };
+
+        let mut events = Vec::new();
+        let cancel_false = AtomicBool::new(false);
+        let res = scan_rules_with_progress(
+            &rules_file,
+            Some(vec![tmp.path().to_string_lossy().to_string()]),
+            true,
+            &cancel_false,
+            |p| events.push(p),
+        )
+        .unwrap();
+        assert_eq!(res.candidates.len(), 1);
+        assert!(events.len() >= 2);
+        assert_eq!(events.last().map(|e| e.rules_done), Some(1));
+
+        let cancel_true = AtomicBool::new(true);
+        let cancelled = scan_rules_with_progress(
+            &rules_file,
+            Some(vec![tmp.path().to_string_lossy().to_string()]),
+            true,
+            &cancel_true,
+            |_| {},
+        );
+        assert!(matches!(cancelled, Err(AppError::ScanCancelled)));
     }
 }

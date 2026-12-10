@@ -13,7 +13,8 @@ use crate::app_manager::{
     UninstallLaunchResult,
 };
 use crate::cleaner::{
-    load_cleanup_rules, scan_smart_cleanup as run_smart_cleanup, CleanupRulesFile, SmartScanResult,
+    load_cleanup_rules, scan_smart_cleanup_with_progress as run_smart_cleanup_with_progress,
+    CleanupRulesFile, SmartCleanupState, SmartScanResult,
 };
 use crate::error::AppError;
 use crate::memory::{
@@ -221,13 +222,40 @@ pub fn get_cleanup_rules() -> Result<CleanupRulesFile, AppError> {
 
 #[tauri::command]
 pub async fn scan_smart_cleanup(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SmartCleanupState>,
     search_roots: Option<Vec<String>>,
     ignore_min_age: Option<bool>,
 ) -> Result<SmartScanResult, AppError> {
+    if state
+        .is_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::ScanInProgress);
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_scanning),
+    };
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
     let bypass_age = ignore_min_age.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || run_smart_cleanup(search_roots, bypass_age))
-        .await
-        .map_err(|e| AppError::Internal(format!("Smart cleanup scan failed: {}", e)))?
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_smart_cleanup_with_progress(search_roots, bypass_age, &cancel_flag, |progress| {
+            let _ = app.emit("smart_cleanup:progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Smart cleanup scan failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn cancel_smart_cleanup(state: tauri::State<'_, SmartCleanupState>) -> Result<(), AppError> {
+    state.cancel_flag.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 // --- Phase 3: Supervised App Manager & Leftover Scanner ---

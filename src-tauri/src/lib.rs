@@ -9,6 +9,7 @@ pub mod scanner;
 pub mod startup;
 
 use analyzer::DuplicateScannerState;
+use cleaner::SmartCleanupState;
 use safety::executor::CleanupState;
 use scanner::ScannerState;
 
@@ -18,6 +19,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ScannerState::default())
         .manage(DuplicateScannerState::default())
+        .manage(SmartCleanupState::default())
         .manage(CleanupState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_drives,
@@ -31,6 +33,7 @@ pub fn run() {
             commands::get_audit_log_path,
             commands::get_cleanup_rules,
             commands::scan_smart_cleanup,
+            commands::cancel_smart_cleanup,
             commands::list_installed_apps,
             commands::launch_app_uninstaller,
             commands::open_windows_apps_settings,

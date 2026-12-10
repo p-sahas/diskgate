@@ -216,6 +216,16 @@ export interface SmartScanResult {
   candidates: CleanupCandidate[];
 }
 
+export interface SmartCleanupProgress {
+  rules_done: number;
+  total_rules: number;
+  current_rule: string;
+  current_path: string;
+  candidates_found: number;
+  bytes_found: number;
+  elapsed_ms: number;
+}
+
 // --- Phase 3: Supervised App Manager ---
 
 export interface InstalledApp {
