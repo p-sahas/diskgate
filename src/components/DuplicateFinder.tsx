@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Trash2 } from "lucide-react";
 import type {
   DriveInfo,
+  DuplicateFileEntry,
   DuplicateGroup,
   DuplicateProgress,
   DuplicateScanResult,
+  SimilarFileEntry,
   SimilarGroup,
   SimilarMode,
   SimilarScanResult,
@@ -16,6 +18,11 @@ import {
   formatNumber,
   formatUnixSeconds,
 } from "../lib/format";
+import {
+  clearShiftTextSelection,
+  computeRangeIndices,
+  shouldIgnoreRowClick,
+} from "../lib/selection";
 import {
   cancelDuplicateScan,
   extractErrorMessage,
@@ -33,6 +40,8 @@ interface DuplicateFinderProps {
   deletedBatch: { id: number; paths: string[] } | null;
   onToggleStage: (item: StagedItem) => void;
   onStageMany: (items: StagedItem[]) => void;
+  onUnstageMany: (paths: string[]) => void;
+  onClearStaged: () => void;
   onRequestDeleteItem: (item: StagedItem) => void;
   onOpenConfirmModal: () => void;
 }
@@ -83,6 +92,8 @@ export function DuplicateFinder({
   deletedBatch,
   onToggleStage,
   onStageMany,
+  onUnstageMany,
+  onClearStaged,
   onRequestDeleteItem,
   onOpenConfirmModal,
 }: DuplicateFinderProps) {
@@ -102,9 +113,11 @@ export function DuplicateFinder({
     null
   );
   const [error, setError] = useState<string | null>(null);
+  const groupAnchorRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     setGroupLimit(GROUPS_PAGE_SIZE);
+    groupAnchorRef.current.clear();
   }, [mode, exactResult, similarResult]);
 
   useEffect(() => {
@@ -238,38 +251,138 @@ export function DuplicateFinder({
     }
   };
 
-  const stageDuplicatesKeepFirst = (group: DuplicateGroup) => {
-    const extras: StagedItem[] = group.files
+  const duplicateFileToStaged = (
+    group: DuplicateGroup,
+    f: DuplicateFileEntry
+  ): StagedItem => ({
+    path: f.path,
+    name: f.name,
+    size: group.file_size,
+    is_dir: false,
+    source: "duplicate_finder",
+    is_git_repo: f.is_git_repo,
+  });
+
+  const similarFileToStaged = (
+    group: SimilarGroup,
+    f: SimilarFileEntry
+  ): StagedItem => ({
+    path: f.path,
+    name: f.name,
+    size: f.size,
+    is_dir: false,
+    source: `similar_finder:${group.mode}`,
+    is_git_repo: f.is_git_repo,
+  });
+
+  const toggleDuplicatesKeepFirst = (group: DuplicateGroup) => {
+    const eligible = group.files
       .slice(1)
-      .filter((f) => !f.is_protected && !f.is_git_repo)
-      .map((f) => ({
-        path: f.path,
-        name: f.name,
-        size: group.file_size,
-        is_dir: false,
-        source: "duplicate_finder",
-        is_git_repo: f.is_git_repo,
-      }));
-    if (extras.length > 0) {
-      onStageMany(extras);
+      .filter((f) => !f.is_protected && !f.is_git_repo);
+    if (eligible.length === 0) return;
+    const allStaged = eligible.every((f) => stagedPaths.has(f.path));
+    if (allStaged) {
+      onUnstageMany(eligible.map((f) => f.path));
+    } else {
+      onStageMany(eligible.map((f) => duplicateFileToStaged(group, f)));
     }
   };
 
-  const stageSimilarKeepFirst = (group: SimilarGroup) => {
-    const extras: StagedItem[] = group.files
+  const toggleSimilarKeepFirst = (group: SimilarGroup) => {
+    const eligible = group.files
       .slice(1)
-      .filter((f) => !f.is_protected && !f.is_git_repo)
-      .map((f) => ({
-        path: f.path,
-        name: f.name,
-        size: f.size,
-        is_dir: false,
-        source: `similar_finder:${group.mode}`,
-        is_git_repo: f.is_git_repo,
-      }));
-    if (extras.length > 0) {
-      onStageMany(extras);
+      .filter((f) => !f.is_protected && !f.is_git_repo);
+    if (eligible.length === 0) return;
+    const allStaged = eligible.every((f) => stagedPaths.has(f.path));
+    if (allStaged) {
+      onUnstageMany(eligible.map((f) => f.path));
+    } else {
+      onStageMany(eligible.map((f) => similarFileToStaged(group, f)));
     }
+  };
+
+  const stageAllExactExtras = () => {
+    if (!exactResult) return;
+    const items: StagedItem[] = [];
+    for (const group of exactResult.groups) {
+      for (const f of group.files.slice(1)) {
+        if (!f.is_protected && !f.is_git_repo) {
+          items.push(duplicateFileToStaged(group, f));
+        }
+      }
+    }
+    if (items.length > 0) {
+      onStageMany(items);
+    }
+  };
+
+  const stageAllSimilarExtras = () => {
+    if (!similarResult) return;
+    const items: StagedItem[] = [];
+    for (const group of similarResult.groups) {
+      for (const f of group.files.slice(1)) {
+        if (!f.is_protected && !f.is_git_repo) {
+          items.push(similarFileToStaged(group, f));
+        }
+      }
+    }
+    if (items.length > 0) {
+      onStageMany(items);
+    }
+  };
+
+  const handleSelectExactRow = (
+    group: DuplicateGroup,
+    index: number,
+    file: DuplicateFileEntry,
+    shiftKey: boolean
+  ) => {
+    if (file.is_protected) return;
+    clearShiftTextSelection(shiftKey);
+    const key = `exact:${group.hash}`;
+    const anchor = groupAnchorRef.current.get(key) ?? null;
+    if (shiftKey && anchor !== null) {
+      const [start, end] = computeRangeIndices(anchor, index);
+      const range = group.files
+        .slice(start, end + 1)
+        .filter((f) => !f.is_protected);
+      const shouldStage = !stagedPaths.has(file.path);
+      if (shouldStage) {
+        onStageMany(range.map((f) => duplicateFileToStaged(group, f)));
+      } else {
+        onUnstageMany(range.map((f) => f.path));
+      }
+    } else {
+      onToggleStage(duplicateFileToStaged(group, file));
+    }
+    groupAnchorRef.current.set(key, index);
+  };
+
+  const handleSelectSimilarRow = (
+    group: SimilarGroup,
+    index: number,
+    file: SimilarFileEntry,
+    shiftKey: boolean
+  ) => {
+    if (file.is_protected) return;
+    clearShiftTextSelection(shiftKey);
+    const key = `similar:${group.id}`;
+    const anchor = groupAnchorRef.current.get(key) ?? null;
+    if (shiftKey && anchor !== null) {
+      const [start, end] = computeRangeIndices(anchor, index);
+      const range = group.files
+        .slice(start, end + 1)
+        .filter((f) => !f.is_protected);
+      const shouldStage = !stagedPaths.has(file.path);
+      if (shouldStage) {
+        onStageMany(range.map((f) => similarFileToStaged(group, f)));
+      } else {
+        onUnstageMany(range.map((f) => f.path));
+      }
+    } else {
+      onToggleStage(similarFileToStaged(group, file));
+    }
+    groupAnchorRef.current.set(key, index);
   };
 
   const effectiveTarget = targetPath || "__ALL_DRIVES__";
@@ -439,31 +552,54 @@ export function DuplicateFinder({
       {mode === "exact" ? (
         exactResult ? (
           <>
-            <div className="flex flex-wrap items-center gap-6 rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-2.5 text-xs text-zinc-400 tabular-nums">
-              <span>
-                Groups{" "}
-                <strong className="font-mono font-medium text-zinc-100">
-                  {formatNumber(exactResult.groups.length)}
-                </strong>
-              </span>
-              <span>
-                Wasted{" "}
-                <strong className="font-mono font-medium text-zinc-100">
-                  {formatBytes(exactResult.total_wasted_bytes)}
-                </strong>
-              </span>
-              <span>
-                Examined{" "}
-                <strong className="font-mono font-medium text-zinc-100">
-                  {formatNumber(exactResult.files_examined)}
-                </strong>
-              </span>
-              <span>
-                Time{" "}
-                <strong className="font-mono font-medium text-zinc-200">
-                  {formatDuration(exactResult.duration_ms)}
-                </strong>
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-2.5 text-xs text-zinc-400 tabular-nums">
+              <div className="flex flex-wrap items-center gap-6">
+                <span>
+                  Groups{" "}
+                  <strong className="font-mono font-medium text-zinc-100">
+                    {formatNumber(exactResult.groups.length)}
+                  </strong>
+                </span>
+                <span>
+                  Wasted{" "}
+                  <strong className="font-mono font-medium text-zinc-100">
+                    {formatBytes(exactResult.total_wasted_bytes)}
+                  </strong>
+                </span>
+                <span>
+                  Examined{" "}
+                  <strong className="font-mono font-medium text-zinc-100">
+                    {formatNumber(exactResult.files_examined)}
+                  </strong>
+                </span>
+                <span>
+                  Time{" "}
+                  <strong className="font-mono font-medium text-zinc-200">
+                    {formatDuration(exactResult.duration_ms)}
+                  </strong>
+                </span>
+              </div>
+
+              {exactResult.groups.length > 0 && (
+                <div className="flex items-center gap-2">
+                  {stagedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearStaged}
+                      className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={stageAllExactExtras}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                  >
+                    Select All Extras (Keep 1st)
+                  </button>
+                </div>
+              )}
             </div>
 
             {exactResult.groups.length === 0 ? (
@@ -473,137 +609,153 @@ export function DuplicateFinder({
               </div>
             ) : (
               <div className="space-y-3">
-                {exactResult.groups.slice(0, groupLimit).map((group) => (
-                  <div
-                    key={group.hash}
-                    className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#111113] px-3.5 py-2 text-xs">
-                      <div className="flex items-center gap-3 font-mono tabular-nums">
-                        <span className="font-medium text-zinc-100">
-                          {group.files.length} copies
-                        </span>
-                        <span className="text-zinc-400">
-                          {formatBytes(group.file_size)} each
-                        </span>
-                        <span className="text-zinc-300">
-                          {formatBytes(group.wasted_bytes)} wasted
-                        </span>
-                        <span className="hidden text-[11px] text-zinc-600 sm:inline">
-                          {group.hash.slice(0, 12)}
-                        </span>
+                {exactResult.groups.slice(0, groupLimit).map((group) => {
+                  const eligibleExtras = group.files
+                    .slice(1)
+                    .filter((f) => !f.is_protected && !f.is_git_repo);
+                  const allExtrasStaged =
+                    eligibleExtras.length > 0 &&
+                    eligibleExtras.every((f) => stagedPaths.has(f.path));
+
+                  return (
+                    <div
+                      key={group.hash}
+                      className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#111113] px-3.5 py-2 text-xs">
+                        <div className="flex items-center gap-3 font-mono tabular-nums">
+                          <span className="font-medium text-zinc-100">
+                            {group.files.length} copies
+                          </span>
+                          <span className="text-zinc-400">
+                            {formatBytes(group.file_size)} each
+                          </span>
+                          <span className="text-zinc-300">
+                            {formatBytes(group.wasted_bytes)} wasted
+                          </span>
+                          <span className="hidden text-[11px] text-zinc-600 sm:inline">
+                            {group.hash.slice(0, 12)}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={eligibleExtras.length === 0}
+                          onClick={() => toggleDuplicatesKeepFirst(group)}
+                          className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                        >
+                          {allExtrasStaged
+                            ? "Deselect Extras"
+                            : "Stage Extras (Keep 1st)"}
+                        </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => stageDuplicatesKeepFirst(group)}
-                        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-                      >
-                        Stage Extras (Keep 1st)
-                      </button>
-                    </div>
-
-                    <div className="divide-y divide-zinc-800/60">
-                      {group.files.map((file, idx) => {
-                        const staged = stagedPaths.has(file.path);
-                        return (
-                          <div
-                            key={file.path}
-                            className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs ${
-                              staged ? "bg-zinc-800/45" : ""
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <input
-                                type="checkbox"
-                                checked={staged}
-                                disabled={file.is_protected}
-                                title={
-                                  file.is_protected
-                                    ? file.protection_reason ?? "Protected"
-                                    : "Add to Review Queue"
-                                }
-                                onChange={() =>
-                                  onToggleStage({
-                                    path: file.path,
-                                    name: file.name,
-                                    size: group.file_size,
-                                    is_dir: false,
-                                    source: "duplicate_finder",
-                                    is_git_repo: file.is_git_repo,
-                                  })
-                                }
-                                className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
-                              />
-                              <span className="truncate font-mono text-zinc-200">
-                                {file.path}
-                              </span>
-                              {idx === 0 && (
-                                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                                  1st
-                                </span>
-                              )}
-                              {file.is_git_repo && (
-                                <span
+                      <div className="divide-y divide-zinc-800/60">
+                        {group.files.map((file, idx) => {
+                          const staged = stagedPaths.has(file.path);
+                          return (
+                            <div
+                              key={file.path}
+                              onClick={(e) => {
+                                if (shouldIgnoreRowClick(e.target)) return;
+                                handleSelectExactRow(
+                                  group,
+                                  idx,
+                                  file,
+                                  e.shiftKey
+                                );
+                              }}
+                              className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs hover:bg-zinc-800/35 ${
+                                file.is_protected ? "" : "cursor-pointer"
+                              } ${staged ? "bg-zinc-800/45" : ""}`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={staged}
+                                  disabled={file.is_protected}
                                   title={
-                                    file.protection_reason ??
-                                    "Git repository (.git override required on execute)"
+                                    file.is_protected
+                                      ? file.protection_reason ?? "Protected"
+                                      : "Select file (Shift+Click for range)"
                                   }
-                                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
-                                >
-                                  Git
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleSelectExactRow(
+                                      group,
+                                      idx,
+                                      file,
+                                      e.shiftKey
+                                    );
+                                  }}
+                                  onChange={() => {}}
+                                  className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
+                                />
+                                <span className="truncate font-mono text-zinc-200">
+                                  {file.path}
                                 </span>
-                              )}
-                              {file.is_protected && (
-                                <span
-                                  title={file.protection_reason ?? "Protected"}
-                                  className="text-[11px] text-rose-400"
-                                >
-                                  Protected
+                                {idx === 0 && (
+                                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    1st
+                                  </span>
+                                )}
+                                {file.is_git_repo && (
+                                  <span
+                                    title={
+                                      file.protection_reason ??
+                                      "Git repository (.git override required on execute)"
+                                    }
+                                    className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                  >
+                                    Git
+                                  </span>
+                                )}
+                                {file.is_protected && (
+                                  <span
+                                    title={file.protection_reason ?? "Protected"}
+                                    className="text-[11px] text-rose-400"
+                                  >
+                                    Protected
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="text-zinc-500 tabular-nums">
+                                  {formatUnixSeconds(file.modified_at)}
                                 </span>
-                              )}
+                                <button
+                                  type="button"
+                                  title="Open in File Explorer"
+                                  onClick={() => void handleReveal(file.path)}
+                                  className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                                >
+                                  <ExternalLink className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={file.is_protected}
+                                  title={
+                                    file.is_protected
+                                      ? file.protection_reason ?? "Protected"
+                                      : "Delete (Review & Confirm)"
+                                  }
+                                  onClick={() =>
+                                    onRequestDeleteItem(
+                                      duplicateFileToStaged(group, file)
+                                    )
+                                  }
+                                  className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span className="text-zinc-500 tabular-nums">
-                                {formatUnixSeconds(file.modified_at)}
-                              </span>
-                              <button
-                                type="button"
-                                title="Open in File Explorer"
-                                onClick={() => void handleReveal(file.path)}
-                                className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-                              >
-                                <ExternalLink className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={file.is_protected}
-                                title={
-                                  file.is_protected
-                                    ? file.protection_reason ?? "Protected"
-                                    : "Delete (Review & Confirm)"
-                                }
-                                onClick={() =>
-                                  onRequestDeleteItem({
-                                    path: file.path,
-                                    name: file.name,
-                                    size: group.file_size,
-                                    is_dir: false,
-                                    source: "duplicate_finder",
-                                    is_git_repo: file.is_git_repo,
-                                  })
-                                }
-                                className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {exactResult.groups.length > groupLimit && (
                   <div className="flex items-center justify-between rounded-lg border border-zinc-800/90 bg-[#111113] px-4 py-2.5 text-xs text-zinc-400">
                     <span className="tabular-nums">
@@ -631,32 +783,55 @@ export function DuplicateFinder({
         )
       ) : showSimilarResults ? (
         <>
-          <div className="flex flex-wrap items-center gap-6 rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-2.5 text-xs text-zinc-400 tabular-nums">
-            <span>
-              Groups{" "}
-              <strong className="font-mono font-medium text-zinc-100">
-                {formatNumber(similarResult.groups.length)}
-              </strong>
-            </span>
-            <span>
-              Potential Savings{" "}
-              <strong className="font-mono font-medium text-zinc-100">
-                {formatBytes(similarResult.total_savings_bytes)}
-              </strong>
-            </span>
-            <span>
-              Analyzed{" "}
-              <strong className="font-mono font-medium text-zinc-100">
-                {formatNumber(similarResult.candidates_analyzed)}
-              </strong>{" "}
-              of {formatNumber(similarResult.files_examined)} files
-            </span>
-            <span>
-              Time{" "}
-              <strong className="font-mono font-medium text-zinc-200">
-                {formatDuration(similarResult.duration_ms)}
-              </strong>
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-2.5 text-xs text-zinc-400 tabular-nums">
+            <div className="flex flex-wrap items-center gap-6">
+              <span>
+                Groups{" "}
+                <strong className="font-mono font-medium text-zinc-100">
+                  {formatNumber(similarResult.groups.length)}
+                </strong>
+              </span>
+              <span>
+                Potential Savings{" "}
+                <strong className="font-mono font-medium text-zinc-100">
+                  {formatBytes(similarResult.total_savings_bytes)}
+                </strong>
+              </span>
+              <span>
+                Analyzed{" "}
+                <strong className="font-mono font-medium text-zinc-100">
+                  {formatNumber(similarResult.candidates_analyzed)}
+                </strong>{" "}
+                of {formatNumber(similarResult.files_examined)} files
+              </span>
+              <span>
+                Time{" "}
+                <strong className="font-mono font-medium text-zinc-200">
+                  {formatDuration(similarResult.duration_ms)}
+                </strong>
+              </span>
+            </div>
+
+            {similarResult.groups.length > 0 && (
+              <div className="flex items-center gap-2">
+                {stagedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearStaged}
+                    className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={stageAllSimilarExtras}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                >
+                  Select All Extras (Keep 1st)
+                </button>
+              </div>
+            )}
           </div>
 
           {similarResult.groups.length === 0 ? (
@@ -665,145 +840,161 @@ export function DuplicateFinder({
             </div>
           ) : (
             <div className="space-y-3">
-              {similarResult.groups.slice(0, groupLimit).map((group) => (
-                <div
-                  key={group.id}
-                  className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#111113] px-3.5 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-3 tabular-nums">
-                      <span className="font-medium text-zinc-100">
-                        {group.reason}
-                      </span>
-                      <span className="font-mono text-zinc-400">
-                        {group.files.length} files
-                      </span>
-                      <span className="font-mono text-zinc-300">
-                        {formatBytes(group.potential_savings_bytes)} recoverable
-                      </span>
+              {similarResult.groups.slice(0, groupLimit).map((group) => {
+                const eligibleExtras = group.files
+                  .slice(1)
+                  .filter((f) => !f.is_protected && !f.is_git_repo);
+                const allExtrasStaged =
+                  eligibleExtras.length > 0 &&
+                  eligibleExtras.every((f) => stagedPaths.has(f.path));
+
+                return (
+                  <div
+                    key={group.id}
+                    className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#111113] px-3.5 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                        <span className="font-medium text-zinc-100">
+                          {group.reason}
+                        </span>
+                        <span className="font-mono text-zinc-400">
+                          {group.files.length} files
+                        </span>
+                        <span className="font-mono text-zinc-300">
+                          {formatBytes(group.potential_savings_bytes)} recoverable
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={eligibleExtras.length === 0}
+                        onClick={() => toggleSimilarKeepFirst(group)}
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                      >
+                        {allExtrasStaged
+                          ? "Deselect Extras"
+                          : "Stage Extras (Keep 1st)"}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => stageSimilarKeepFirst(group)}
-                      className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-                    >
-                      Stage Extras (Keep 1st)
-                    </button>
-                  </div>
-
-                  <div className="divide-y divide-zinc-800/60">
-                    {group.files.map((file, idx) => {
-                      const staged = stagedPaths.has(file.path);
-                      return (
-                        <div
-                          key={file.path}
-                          className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs ${
-                            staged ? "bg-zinc-800/45" : ""
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <input
-                              type="checkbox"
-                              checked={staged}
-                              disabled={file.is_protected}
-                              title={
-                                file.is_protected
-                                  ? file.protection_reason ?? "Protected"
-                                  : "Add to Review Queue"
-                              }
-                              onChange={() =>
-                                onToggleStage({
-                                  path: file.path,
-                                  name: file.name,
-                                  size: file.size,
-                                  is_dir: false,
-                                  source: `similar_finder:${group.mode}`,
-                                  is_git_repo: file.is_git_repo,
-                                })
-                              }
-                              className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
-                            />
-                            <span className="truncate font-mono text-zinc-200">
-                              {file.path}
-                            </span>
-                            {idx === 0 && (
-                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                                1st
-                              </span>
-                            )}
-                            <span className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
-                              {file.similarity_percent}%
-                            </span>
-                            {file.detail && (
-                              <span className="shrink-0 rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                                {file.detail}
-                              </span>
-                            )}
-                            {file.is_git_repo && (
-                              <span
+                    <div className="divide-y divide-zinc-800/60">
+                      {group.files.map((file, idx) => {
+                        const staged = stagedPaths.has(file.path);
+                        return (
+                          <div
+                            key={file.path}
+                            onClick={(e) => {
+                              if (shouldIgnoreRowClick(e.target)) return;
+                              handleSelectSimilarRow(
+                                group,
+                                idx,
+                                file,
+                                e.shiftKey
+                              );
+                            }}
+                            className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs hover:bg-zinc-800/35 ${
+                              file.is_protected ? "" : "cursor-pointer"
+                            } ${staged ? "bg-zinc-800/45" : ""}`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={staged}
+                                disabled={file.is_protected}
                                 title={
-                                  file.protection_reason ??
-                                  "Git repository (.git override required on execute)"
+                                  file.is_protected
+                                    ? file.protection_reason ?? "Protected"
+                                    : "Select file (Shift+Click for range)"
                                 }
-                                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
-                              >
-                                Git
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSelectSimilarRow(
+                                    group,
+                                    idx,
+                                    file,
+                                    e.shiftKey
+                                  );
+                                }}
+                                onChange={() => {}}
+                                className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
+                              />
+                              <span className="truncate font-mono text-zinc-200">
+                                {file.path}
                               </span>
-                            )}
-                            {file.is_protected && (
-                              <span
-                                title={file.protection_reason ?? "Protected"}
-                                className="text-[11px] text-rose-400"
-                              >
-                                Protected
+                              {idx === 0 && (
+                                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                  1st
+                                </span>
+                              )}
+                              <span className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
+                                {file.similarity_percent}%
                               </span>
-                            )}
+                              {file.detail && (
+                                <span className="shrink-0 rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                                  {file.detail}
+                                </span>
+                              )}
+                              {file.is_git_repo && (
+                                <span
+                                  title={
+                                    file.protection_reason ??
+                                    "Git repository (.git override required on execute)"
+                                  }
+                                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                >
+                                  Git
+                                </span>
+                              )}
+                              {file.is_protected && (
+                                <span
+                                  title={file.protection_reason ?? "Protected"}
+                                  className="text-[11px] text-rose-400"
+                                >
+                                  Protected
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2.5">
+                              <span className="font-mono text-zinc-300 tabular-nums">
+                                {formatBytes(file.size)}
+                              </span>
+                              <span className="text-zinc-500 tabular-nums">
+                                {formatUnixSeconds(file.modified_at)}
+                              </span>
+                              <button
+                                type="button"
+                                title="Open in File Explorer"
+                                onClick={() => void handleReveal(file.path)}
+                                className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                              >
+                                <ExternalLink className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={file.is_protected}
+                                title={
+                                  file.is_protected
+                                    ? file.protection_reason ?? "Protected"
+                                    : "Delete (Review & Confirm)"
+                                }
+                                onClick={() =>
+                                  onRequestDeleteItem(
+                                    similarFileToStaged(group, file)
+                                  )
+                                }
+                                className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex shrink-0 items-center gap-2.5">
-                            <span className="font-mono text-zinc-300 tabular-nums">
-                              {formatBytes(file.size)}
-                            </span>
-                            <span className="text-zinc-500 tabular-nums">
-                              {formatUnixSeconds(file.modified_at)}
-                            </span>
-                            <button
-                              type="button"
-                              title="Open in File Explorer"
-                              onClick={() => void handleReveal(file.path)}
-                              className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-                            >
-                              <ExternalLink className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={file.is_protected}
-                              title={
-                                file.is_protected
-                                  ? file.protection_reason ?? "Protected"
-                                  : "Delete (Review & Confirm)"
-                              }
-                              onClick={() =>
-                                onRequestDeleteItem({
-                                  path: file.path,
-                                  name: file.name,
-                                  size: file.size,
-                                  is_dir: false,
-                                  source: `similar_finder:${group.mode}`,
-                                  is_git_repo: file.is_git_repo,
-                                })
-                              }
-                              className="rounded p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-25"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
               {similarResult.groups.length > groupLimit && (
                 <div className="flex items-center justify-between rounded-lg border border-zinc-800/90 bg-[#111113] px-4 py-2.5 text-xs text-zinc-400">
                   <span className="tabular-nums">

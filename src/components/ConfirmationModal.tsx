@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { File, Folder, X } from "lucide-react";
+import { File, Folder, Minus, X } from "lucide-react";
 import type { CleanupProgress, DeleteMode, StagedItem } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
 
@@ -12,20 +12,24 @@ export interface ConfirmExecuteOptions {
 
 interface ConfirmationModalProps {
   open: boolean;
+  minimized: boolean;
   items: StagedItem[];
   executing: boolean;
   progress: CleanupProgress | null;
   errorMessage: string | null;
+  onMinimize: () => void;
   onCancel: () => void;
   onConfirmExecute: (options: ConfirmExecuteOptions) => void;
 }
 
 export function ConfirmationModal({
   open,
+  minimized,
   items,
   executing,
   progress,
   errorMessage,
+  onMinimize,
   onCancel,
   onConfirmExecute,
 }: ConfirmationModalProps) {
@@ -47,7 +51,23 @@ export function ConfirmationModal({
     }
   }, [open]);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (!open || minimized) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (executing) {
+          onMinimize();
+        } else {
+          onCancel();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, minimized, executing, onMinimize, onCancel]);
+
+  if (!open || minimized) return null;
 
   const totalBytes = items.reduce((acc, item) => acc + item.size, 0);
   const hasGitItems = items.some(
@@ -65,12 +85,16 @@ export function ConfirmationModal({
 
   return (
     <div
+      onClick={() => (executing ? onMinimize() : onCancel())}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-[#111113] shadow-2xl">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-[#111113] shadow-2xl"
+      >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div>
             <h3
@@ -86,14 +110,27 @@ export function ConfirmationModal({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={onCancel}
-            disabled={executing}
-            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            {executing && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                title="Minimize to background"
+                aria-label="Minimize deletion dialog"
+                className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <Minus className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onCancel}
+              disabled={executing}
+              className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
@@ -319,14 +356,24 @@ export function ConfirmationModal({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3.5">
-          <button
-            type="button"
-            onClick={onCancel}
-            disabled={executing}
-            className="rounded-md border border-zinc-700 bg-zinc-900 px-4 py-2 text-[13px] font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
-          >
-            Cancel
-          </button>
+          {executing ? (
+            <button
+              type="button"
+              onClick={onMinimize}
+              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-4 py-2 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              <Minus className="h-3.5 w-3.5" />
+              Minimize
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="rounded-md border border-zinc-700 bg-zinc-900 px-4 py-2 text-[13px] font-medium text-zinc-300 hover:bg-zinc-800"
+            >
+              Cancel
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>

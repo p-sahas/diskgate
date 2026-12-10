@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
@@ -24,11 +24,18 @@ import {
   formatUnixSeconds,
 } from "../lib/format";
 import {
+  clearShiftTextSelection,
+  computeRangeIndices,
+  getSelectionSummary,
+  shouldIgnoreRowClick,
+} from "../lib/selection";
+import {
   extractErrorMessage,
   getScanAnalytics,
   revealInExplorer,
 } from "../lib/tauri";
 import { TreemapChart } from "./TreemapChart";
+import { TriStateCheckbox } from "./TriStateCheckbox";
 
 type ExplorerSubTab = "folders" | "largest" | "analytics";
 type SortField = "size" | "name" | "files";
@@ -42,12 +49,16 @@ interface StorageExplorerProps {
   scanError: string | null;
   stagedPaths: Set<string>;
   stagedCount: number;
+  stagedBytes: number;
   onScanPath: (path: string) => void;
   onRefreshFolder: (path: string) => void;
   onCancelScan: () => void;
   onPickFolder: () => Promise<void>;
   onNavigateFolder: (path: string) => void;
   onToggleStage: (item: StagedItem) => void;
+  onStageMany: (items: StagedItem[]) => void;
+  onUnstageMany: (paths: string[]) => void;
+  onClearStaged: () => void;
   onRequestDeleteItem: (item: StagedItem) => void;
   onOpenConfirmModal: () => void;
 }
@@ -61,12 +72,16 @@ export function StorageExplorer({
   scanError,
   stagedPaths,
   stagedCount,
+  stagedBytes,
   onScanPath,
   onRefreshFolder,
   onCancelScan,
   onPickFolder,
   onNavigateFolder,
   onToggleStage,
+  onStageMany,
+  onUnstageMany,
+  onClearStaged,
   onRequestDeleteItem,
   onOpenConfirmModal,
 }: StorageExplorerProps) {
@@ -77,6 +92,13 @@ export function StorageExplorer({
   const [filterText, setFilterText] = useState<string>("");
   const [analytics, setAnalytics] = useState<ScanAnalytics | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const lastFolderAnchorRef = useRef<number | null>(null);
+  const lastLargestAnchorRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    lastFolderAnchorRef.current = null;
+    lastLargestAnchorRef.current = null;
+  }, [currentListing?.current_path, subTab, filterText, sortField, sortDesc]);
 
   useEffect(() => {
     if (!selectedDrive && drives.length > 0) {
@@ -159,28 +181,116 @@ export function StorageExplorer({
     }
   };
 
-  const stageFolderEntry = (entry: FolderEntry) => {
-    onToggleStage({
-      path: entry.path,
-      name: entry.name,
-      size: entry.size,
-      is_dir: entry.is_dir,
-      source: "storage_explorer",
-      is_git_repo: entry.is_git_repo,
-    });
+  const folderEntryToStaged = (entry: FolderEntry): StagedItem => ({
+    path: entry.path,
+    name: entry.name,
+    size: entry.size,
+    is_dir: entry.is_dir,
+    source: "storage_explorer",
+    is_git_repo: entry.is_git_repo,
+  });
+
+  const largestFileToStaged = (file: LargestFileEntry): StagedItem => ({
+    path: file.path,
+    name: file.name,
+    size: file.size,
+    is_dir: false,
+    source: "largest_files",
+    is_git_repo: file.is_git_repo,
+  });
+
+  const folderSelection = useMemo(
+    () =>
+      getSelectionSummary(
+        sortedEntries,
+        (e) => !e.is_protected,
+        (e) => stagedPaths.has(e.path)
+      ),
+    [sortedEntries, stagedPaths]
+  );
+
+  const largestSelection = useMemo(
+    () =>
+      getSelectionSummary(
+        filteredLargest,
+        (f) => !f.is_protected,
+        (f) => stagedPaths.has(f.path)
+      ),
+    [filteredLargest, stagedPaths]
+  );
+
+  const handleToggleAllFolders = () => {
+    const eligible = sortedEntries.filter((e) => !e.is_protected);
+    if (eligible.length === 0) return;
+    if (folderSelection.allSelected) {
+      onUnstageMany(eligible.map((e) => e.path));
+    } else {
+      onStageMany(eligible.map(folderEntryToStaged));
+    }
   };
 
-  const stageLargestFile = (file: LargestFileEntry) => {
-    onToggleStage({
-      path: file.path,
-      name: file.name,
-      size: file.size,
-      is_dir: false,
-      source: "largest_files",
-      is_git_repo: file.is_git_repo,
-    });
+  const handleToggleAllLargest = () => {
+    const eligible = filteredLargest.filter((f) => !f.is_protected);
+    if (eligible.length === 0) return;
+    if (largestSelection.allSelected) {
+      onUnstageMany(eligible.map((f) => f.path));
+    } else {
+      onStageMany(eligible.map(largestFileToStaged));
+    }
   };
 
+  const handleSelectFolderRow = (
+    index: number,
+    entry: FolderEntry,
+    shiftKey: boolean
+  ) => {
+    if (entry.is_protected) return;
+    clearShiftTextSelection(shiftKey);
+    const anchor = lastFolderAnchorRef.current;
+    if (shiftKey && anchor !== null) {
+      const [start, end] = computeRangeIndices(anchor, index);
+      const range = sortedEntries
+        .slice(start, end + 1)
+        .filter((e) => !e.is_protected);
+      const shouldStage = !stagedPaths.has(entry.path);
+      if (shouldStage) {
+        onStageMany(range.map(folderEntryToStaged));
+      } else {
+        onUnstageMany(range.map((e) => e.path));
+      }
+    } else {
+      onToggleStage(folderEntryToStaged(entry));
+    }
+    lastFolderAnchorRef.current = index;
+  };
+
+  const handleSelectLargestRow = (
+    index: number,
+    file: LargestFileEntry,
+    shiftKey: boolean
+  ) => {
+    if (file.is_protected) return;
+    clearShiftTextSelection(shiftKey);
+    const anchor = lastLargestAnchorRef.current;
+    if (shiftKey && anchor !== null) {
+      const [start, end] = computeRangeIndices(anchor, index);
+      const range = filteredLargest
+        .slice(start, end + 1)
+        .filter((f) => !f.is_protected);
+      const shouldStage = !stagedPaths.has(file.path);
+      if (shouldStage) {
+        onStageMany(range.map(largestFileToStaged));
+      } else {
+        onUnstageMany(range.map((f) => f.path));
+      }
+    } else {
+      onToggleStage(largestFileToStaged(file));
+    }
+    lastLargestAnchorRef.current = index;
+  };
+
+  const activeSelection =
+    subTab === "folders" ? folderSelection : largestSelection;
   const effectiveDrive = selectedDrive || drives[0]?.mount_point || "C:\\";
 
   return (
@@ -396,12 +506,79 @@ export function StorageExplorer({
             )}
           </div>
 
+          {subTab !== "analytics" &&
+            (activeSelection.selectedCount > 0 || stagedCount > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-900/50 px-3.5 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-zinc-300 tabular-nums">
+                  <span className="font-medium text-zinc-100">
+                    {activeSelection.selectedCount} selected here
+                  </span>
+                  {stagedCount > activeSelection.selectedCount && (
+                    <span className="text-zinc-400">
+                      · {stagedCount} total queued ({formatBytes(stagedBytes)})
+                    </span>
+                  )}
+                  <span className="text-zinc-500">· Shift+Click for range</span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {activeSelection.selectableCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={
+                        subTab === "folders"
+                          ? handleToggleAllFolders
+                          : handleToggleAllLargest
+                      }
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                    >
+                      {activeSelection.allSelected
+                        ? "Deselect View"
+                        : `Select All (${activeSelection.selectableCount})`}
+                    </button>
+                  )}
+                  {stagedCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onClearStaged}
+                        className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                      >
+                        Clear All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenConfirmModal}
+                        className="inline-flex items-center gap-1 rounded bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete ({stagedCount})…
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
           {subTab === "folders" ? (
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-zinc-800/90 bg-[#0b0b0d] text-[11px] font-medium text-zinc-500">
-                    <th className="w-9 px-3 py-2 text-center">Stage</th>
+                    <th className="w-10 px-3 py-2 text-center">
+                      <TriStateCheckbox
+                        checked={folderSelection.allSelected}
+                        indeterminate={folderSelection.someSelected}
+                        disabled={folderSelection.selectableCount === 0}
+                        title={
+                          folderSelection.allSelected
+                            ? "Deselect all items in this folder"
+                            : `Select all ${folderSelection.selectableCount} non-protected item(s)`
+                        }
+                        ariaLabel="Select all entries in folder"
+                        onChange={handleToggleAllFolders}
+                      />
+                    </th>
                     <th className="px-3 py-2">
                       <button
                         type="button"
@@ -446,7 +623,7 @@ export function StorageExplorer({
                       </td>
                     </tr>
                   ) : (
-                    sortedEntries.map((entry) => {
+                    sortedEntries.map((entry, idx) => {
                       const staged = stagedPaths.has(entry.path);
                       const pct = Math.min(
                         100,
@@ -455,9 +632,13 @@ export function StorageExplorer({
                       return (
                         <tr
                           key={entry.path}
+                          onClick={(e) => {
+                            if (shouldIgnoreRowClick(e.target)) return;
+                            handleSelectFolderRow(idx, entry, e.shiftKey);
+                          }}
                           className={`hover:bg-zinc-800/35 ${
-                            staged ? "bg-zinc-800/45" : ""
-                          }`}
+                            entry.is_protected ? "" : "cursor-pointer"
+                          } ${staged ? "bg-zinc-800/45" : ""}`}
                         >
                           <td className="px-3 py-2 text-center">
                             <input
@@ -467,9 +648,13 @@ export function StorageExplorer({
                               title={
                                 entry.is_protected
                                   ? entry.protection_reason ?? "Protected"
-                                  : "Add to Review Queue"
+                                  : "Select item (Shift+Click for range)"
                               }
-                              onChange={() => stageFolderEntry(entry)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectFolderRow(idx, entry, e.shiftKey);
+                              }}
+                              onChange={() => {}}
                               className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
                             />
                           </td>
@@ -577,7 +762,20 @@ export function StorageExplorer({
               <table className="w-full border-collapse text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-zinc-800/90 bg-[#0b0b0d] text-[11px] font-medium text-zinc-500">
-                    <th className="w-9 px-3 py-2 text-center">Stage</th>
+                    <th className="w-10 px-3 py-2 text-center">
+                      <TriStateCheckbox
+                        checked={largestSelection.allSelected}
+                        indeterminate={largestSelection.someSelected}
+                        disabled={largestSelection.selectableCount === 0}
+                        title={
+                          largestSelection.allSelected
+                            ? "Deselect all visible files"
+                            : `Select all ${largestSelection.selectableCount} non-protected file(s)`
+                        }
+                        ariaLabel="Select all largest files"
+                        onChange={handleToggleAllLargest}
+                      />
+                    </th>
                     <th className="w-10 px-3 py-2 text-right">#</th>
                     <th className="px-3 py-2">File &amp; Path</th>
                     <th className="w-28 px-3 py-2 text-right">Size</th>
@@ -591,9 +789,13 @@ export function StorageExplorer({
                     return (
                       <tr
                         key={file.path}
+                        onClick={(e) => {
+                          if (shouldIgnoreRowClick(e.target)) return;
+                          handleSelectLargestRow(idx, file, e.shiftKey);
+                        }}
                         className={`hover:bg-zinc-800/35 ${
-                          staged ? "bg-zinc-800/45" : ""
-                        }`}
+                          file.is_protected ? "" : "cursor-pointer"
+                        } ${staged ? "bg-zinc-800/45" : ""}`}
                       >
                         <td className="px-3 py-2 text-center">
                           <input
@@ -603,9 +805,13 @@ export function StorageExplorer({
                             title={
                               file.is_protected
                                 ? file.protection_reason ?? "Protected"
-                                : "Add to Review Queue"
+                                : "Select file (Shift+Click for range)"
                             }
-                            onChange={() => stageLargestFile(file)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSelectLargestRow(idx, file, e.shiftKey);
+                            }}
+                            onChange={() => {}}
                             className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
                           />
                         </td>

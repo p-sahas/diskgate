@@ -24,6 +24,8 @@ pub struct DriveInfo {
     pub used_bytes: u64,
     pub usage_percent: f64,
     pub is_removable: bool,
+    pub recycle_bin_max_bytes: Option<u64>,
+    pub recycle_bin_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +124,76 @@ pub struct ScannerState {
     pub last_index: Arc<RwLock<Option<ScanIndex>>>,
 }
 
+#[cfg(windows)]
+pub fn query_drive_recycle_bin_limit(mount_point: &str) -> (Option<u64>, bool) {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    let clean = strip_verbatim_prefix(mount_point.trim()).replace('/', r"\");
+    let root = if clean.len() >= 2 && clean.as_bytes()[1] == b':' {
+        format!(r"{}:\", clean.chars().next().unwrap_or('C').to_ascii_uppercase())
+    } else if clean.ends_with('\\') {
+        clean
+    } else {
+        format!(r"{}\", clean)
+    };
+
+    let wide_root: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut volume_buf = [0u16; 128];
+
+    // SAFETY: `wide_root` is null-terminated and `volume_buf` is a valid stack buffer of length 128 passed with its exact length.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW(
+            wide_root.as_ptr(),
+            volume_buf.as_mut_ptr(),
+            volume_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return (None, false);
+    }
+
+    let len = volume_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(volume_buf.len());
+    let vol_name = String::from_utf16_lossy(&volume_buf[..len]);
+    let (Some(start), Some(end)) = (vol_name.find('{'), vol_name.rfind('}')) else {
+        return (None, false);
+    };
+    if end <= start {
+        return (None, false);
+    }
+    let guid = &vol_name[start..=end];
+
+    let subkey = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+        guid
+    );
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(&subkey, KEY_READ)
+    else {
+        return (None, false);
+    };
+
+    let nuke_on_delete: u32 = key.get_value("NukeOnDelete").unwrap_or(0);
+    if nuke_on_delete != 0 {
+        return (Some(0), true);
+    }
+
+    if let Ok(max_mb) = key.get_value::<u32, _>("MaxCapacity") {
+        if max_mb > 0 {
+            return (Some((max_mb as u64).saturating_mul(1024 * 1024)), false);
+        }
+    }
+
+    (None, false)
+}
+
+#[cfg(not(windows))]
+pub fn query_drive_recycle_bin_limit(_mount_point: &str) -> (Option<u64>, bool) {
+    (None, false)
+}
+
 pub fn list_drives() -> Vec<DriveInfo> {
     let disks = Disks::new_with_refreshed_list();
     let mut drives = Vec::new();
@@ -147,6 +219,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
         let file_system = disk.file_system().to_string_lossy().to_string();
         let disk_kind = format!("{:?}", disk.kind());
+        let (recycle_bin_max_bytes, recycle_bin_disabled) =
+            query_drive_recycle_bin_limit(&mount_point);
 
         drives.push(DriveInfo {
             name,
@@ -158,6 +232,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
             used_bytes,
             usage_percent,
             is_removable: disk.is_removable(),
+            recycle_bin_max_bytes,
+            recycle_bin_disabled,
         });
     }
 

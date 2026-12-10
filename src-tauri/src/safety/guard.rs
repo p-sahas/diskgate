@@ -357,6 +357,23 @@ fn verify_no_unsafe_reparse_points(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn to_windows_verbatim_path(raw: &str) -> Option<PathBuf> {
+    if raw.starts_with(r"\\?\") {
+        return None;
+    }
+    let replaced = raw.replace('/', r"\");
+    let bytes = replaced.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        return Some(PathBuf::from(format!(r"\\?\{}", replaced)));
+    }
+    None
+}
+
 /// Validates a path against all safety invariants before any deletion is permitted.
 pub fn validate_path_for_deletion(
     raw_path: &Path,
@@ -389,18 +406,34 @@ pub fn validate_path_for_deletion(
         });
     }
 
-    // Check target existence without following symlinks
-    let meta = std::fs::symlink_metadata(raw_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            AppError::NotFound(raw_str.clone())
-        } else {
-            AppError::Io(e.to_string())
+    // Check target existence without following symlinks; on Windows retry with `\\?\` verbatim
+    // path so paths > 260 chars or segments with trailing spaces/dots resolve reliably.
+    let (lookup_path, meta) = match std::fs::symlink_metadata(raw_path) {
+        Ok(m) => (raw_path.to_path_buf(), m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                if let Some(verbatim) = to_windows_verbatim_path(&raw_str) {
+                    if let Ok(vm) = std::fs::symlink_metadata(&verbatim) {
+                        (verbatim, vm)
+                    } else {
+                        return Err(AppError::NotFound(raw_str));
+                    }
+                } else {
+                    return Err(AppError::NotFound(raw_str));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(AppError::NotFound(raw_str));
+            }
         }
-    })?;
+        Err(e) => return Err(AppError::Io(e.to_string())),
+    };
 
-    verify_no_unsafe_reparse_points(raw_path)?;
+    verify_no_unsafe_reparse_points(&lookup_path)?;
 
-    let canonical_path = std::fs::canonicalize(raw_path).map_err(|e| AppError::SafetyViolation {
+    let canonical_path = std::fs::canonicalize(&lookup_path).map_err(|e| AppError::SafetyViolation {
         path: raw_str.clone(),
         reason: format!("Failed to canonicalize target path: {}", e),
     })?;

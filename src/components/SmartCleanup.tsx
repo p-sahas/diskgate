@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Trash2, X } from "lucide-react";
 import type {
   CleanupCandidate,
@@ -8,6 +8,12 @@ import type {
 } from "../types/diskgate";
 import { formatBytes, formatDuration, formatNumber } from "../lib/format";
 import {
+  clearShiftTextSelection,
+  computeRangeIndices,
+  getSelectionSummary,
+  shouldIgnoreRowClick,
+} from "../lib/selection";
+import {
   cancelSmartCleanup,
   extractErrorMessage,
   listenSmartCleanupProgress,
@@ -15,6 +21,7 @@ import {
   revealInExplorer,
   scanSmartCleanup,
 } from "../lib/tauri";
+import { TriStateCheckbox } from "./TriStateCheckbox";
 
 interface SmartCleanupProps {
   stagedPaths: Set<string>;
@@ -22,6 +29,8 @@ interface SmartCleanupProps {
   deletedBatch: { id: number; paths: string[] } | null;
   onToggleStage: (item: StagedItem) => void;
   onStageMany: (items: StagedItem[]) => void;
+  onUnstageMany: (paths: string[]) => void;
+  onClearStaged: () => void;
   onRequestDeleteItem: (item: StagedItem) => void;
   onOpenConfirmModal: () => void;
 }
@@ -35,6 +44,8 @@ export function SmartCleanup({
   deletedBatch,
   onToggleStage,
   onStageMany,
+  onUnstageMany,
+  onClearStaged,
   onRequestDeleteItem,
   onOpenConfirmModal,
 }: SmartCleanupProps) {
@@ -57,6 +68,7 @@ export function SmartCleanup({
   const [error, setError] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
+  const lastAnchorRef = useRef<number | null>(null);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -89,6 +101,7 @@ export function SmartCleanup({
 
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
+    lastAnchorRef.current = null;
   }, [categoryFilter, result]);
 
   useEffect(() => {
@@ -191,6 +204,51 @@ export function SmartCleanup({
     source: `smart_cleanup:${c.rule_id}`,
     is_git_repo: c.is_git_repo,
   });
+
+  const selection = useMemo(
+    () =>
+      getSelectionSummary(
+        filteredCandidates,
+        (c) => !c.is_protected,
+        (c) => stagedPaths.has(c.path)
+      ),
+    [filteredCandidates, stagedPaths]
+  );
+
+  const handleToggleAllVisible = () => {
+    const eligible = filteredCandidates.filter((c) => !c.is_protected);
+    if (eligible.length === 0) return;
+    if (selection.allSelected) {
+      onUnstageMany(eligible.map((c) => c.path));
+    } else {
+      onStageMany(eligible.map(toStagedItem));
+    }
+  };
+
+  const handleSelectRow = (
+    index: number,
+    c: CleanupCandidate,
+    shiftKey: boolean
+  ) => {
+    if (c.is_protected) return;
+    clearShiftTextSelection(shiftKey);
+    const anchor = lastAnchorRef.current;
+    if (shiftKey && anchor !== null) {
+      const [start, end] = computeRangeIndices(anchor, index);
+      const range = filteredCandidates
+        .slice(start, end + 1)
+        .filter((item) => !item.is_protected);
+      const shouldStage = !stagedPaths.has(c.path);
+      if (shouldStage) {
+        onStageMany(range.map(toStagedItem));
+      } else {
+        onUnstageMany(range.map((item) => item.path));
+      }
+    } else {
+      onToggleStage(toStagedItem(c));
+    }
+    lastAnchorRef.current = index;
+  };
 
   const categories = [
     { id: "all", label: "All" },
@@ -355,7 +413,37 @@ export function SmartCleanup({
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {selection.selectedCount > 0 && (
+                <span className="text-xs text-zinc-300 tabular-nums">
+                  {selection.selectedCount} selected
+                </span>
+              )}
+              {selection.selectedCount > 0 &&
+                selection.selectedCount < stagedCount && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUnstageMany(
+                        filteredCandidates
+                          .filter((c) => stagedPaths.has(c.path))
+                          .map((c) => c.path)
+                      )
+                    }
+                    className="h-8 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                  >
+                    Deselect View
+                  </button>
+                )}
+              {stagedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearStaged}
+                  className="h-8 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  Clear
+                </button>
+              )}
               <button
                 type="button"
                 onClick={stageAllSafe}
@@ -381,7 +469,20 @@ export function SmartCleanup({
                 <table className="w-full border-collapse text-left text-[13px]">
                   <thead>
                     <tr className="border-b border-zinc-800/90 bg-[#0b0b0d] text-[11px] font-medium text-zinc-500">
-                      <th className="w-10 px-3 py-2.5 text-center">Stage</th>
+                      <th className="w-10 px-3 py-2.5 text-center">
+                        <TriStateCheckbox
+                          checked={selection.allSelected}
+                          indeterminate={selection.someSelected}
+                          disabled={selection.selectableCount === 0}
+                          title={
+                            selection.allSelected
+                              ? `Deselect all ${selection.selectableCount} item(s) in category`
+                              : `Select all ${selection.selectableCount} non-protected item(s) in category`
+                          }
+                          ariaLabel="Select all cleanup targets in category"
+                          onChange={handleToggleAllVisible}
+                        />
+                      </th>
                       <th className="px-3 py-2.5">Target</th>
                       <th className="w-20 px-3 py-2.5">Risk</th>
                       <th className="w-28 px-3 py-2.5 text-right">Size</th>
@@ -391,14 +492,18 @@ export function SmartCleanup({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/60">
-                    {filteredCandidates.slice(0, visibleLimit).map((c) => {
+                    {filteredCandidates.slice(0, visibleLimit).map((c, idx) => {
                       const staged = stagedPaths.has(c.path);
                       return (
                         <tr
                           key={c.path}
+                          onClick={(e) => {
+                            if (shouldIgnoreRowClick(e.target)) return;
+                            handleSelectRow(idx, c, e.shiftKey);
+                          }}
                           className={`hover:bg-zinc-800/35 ${
-                            staged ? "bg-zinc-800/45" : ""
-                          }`}
+                            c.is_protected ? "" : "cursor-pointer"
+                          } ${staged ? "bg-zinc-800/45" : ""}`}
                         >
                           <td className="px-3 py-2 text-center">
                             <input
@@ -408,9 +513,13 @@ export function SmartCleanup({
                               title={
                                 c.is_protected
                                   ? c.protection_reason ?? "Protected"
-                                  : "Add to Review Queue"
+                                  : "Select item (Shift+Click for range)"
                               }
-                              onChange={() => onToggleStage(toStagedItem(c))}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectRow(idx, c, e.shiftKey);
+                              }}
+                              onChange={() => {}}
                               className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-zinc-200 disabled:opacity-30"
                             />
                           </td>

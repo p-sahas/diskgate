@@ -62,6 +62,10 @@ pub struct CleanupItemOutcome {
     pub status: String,
     pub error: Option<String>,
     pub timestamp: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub failure_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +211,7 @@ impl<'a> AuditWriteCtx<'a> {
         size_bytes: u64,
         status: &str,
         error: Option<String>,
+        failure_code: Option<&str>,
     ) -> Result<(), AppError> {
         let ts = Utc::now().to_rfc3339();
         let entry_id = format!("{}-{}", self.plan_id, idx);
@@ -216,6 +221,8 @@ impl<'a> AuditWriteCtx<'a> {
             status: status.to_string(),
             error: error.clone(),
             timestamp: ts.clone(),
+            is_dir: item.is_dir,
+            failure_code: failure_code.map(str::to_string),
         };
         let log_entry = AuditLogEntry {
             id: entry_id,
@@ -231,6 +238,79 @@ impl<'a> AuditWriteCtx<'a> {
         append_audit_entry(self.audit_log_path, &log_entry)?;
         outcomes.push(outcome);
         Ok(())
+    }
+}
+
+fn is_covered_by_ancestor(norm_path: &str, dir_norms: &HashSet<String>) -> bool {
+    let mut slice = norm_path;
+    while let Some(pos) = slice.rfind('\\') {
+        if pos == 0 {
+            break;
+        }
+        let parent = &slice[..pos];
+        if parent.len() == 2 && parent.ends_with(':') {
+            break;
+        }
+        if dir_norms.contains(parent) {
+            return true;
+        }
+        slice = parent;
+    }
+    false
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{} B", bytes)
+    } else {
+        format!("{:.1} {}", val, UNITS[idx])
+    }
+}
+
+fn extract_drive_root(path: &Path) -> Option<String> {
+    let clean = crate::safety::guard::strip_verbatim_prefix(&path.to_string_lossy());
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!(r"{}:\", letter));
+    }
+    None
+}
+
+pub(crate) fn classify_trash_error(raw_err: &str, trash_path: &Path) -> (&'static str, String) {
+    let lower = raw_err.to_ascii_lowercase();
+    let is_bin_capacity_or_path = lower.contains("80270022")
+        || lower.contains("2150039586")
+        || lower.contains("80270023")
+        || lower.contains("80270024")
+        || lower.contains("too large")
+        || lower.contains("too big")
+        || lower.contains("recycle bin")
+        || trash_path.to_string_lossy().len() >= 255;
+
+    if is_bin_capacity_or_path {
+        (
+            "recycle_bin_too_large",
+            format!(
+                "Windows Recycle Bin could not accept this item (too large, bin full, or path exceeds 259 chars). Retry with Force Delete (Permanent) to erase it. ({})",
+                raw_err
+            ),
+        )
+    } else {
+        (
+            "trash_error",
+            AppError::TrashError(raw_err.to_string()).to_string(),
+        )
     }
 }
 
@@ -309,6 +389,14 @@ where
         allow_git_override: plan.allow_git_override,
     };
 
+    let batch_dir_norms: HashSet<String> = plan
+        .items
+        .iter()
+        .filter(|i| i.is_dir)
+        .map(|i| normalize_windows_path(&i.path))
+        .filter(|n| !n.is_empty())
+        .collect();
+
     let mut seen_paths = HashSet::new();
     let total_items = plan.items.len();
     let mut outcomes = Vec::with_capacity(total_items);
@@ -326,7 +414,10 @@ where
         });
 
         let norm = normalize_windows_path(&item.path);
-        if norm.is_empty() || !seen_paths.insert(norm) {
+        if norm.is_empty()
+            || !seen_paths.insert(norm.clone())
+            || is_covered_by_ancestor(&norm, &batch_dir_norms)
+        {
             continue;
         }
 
@@ -334,12 +425,41 @@ where
             Ok(v) => v,
             Err(AppError::SafetyViolation { reason, .. }) => {
                 blocked += 1;
-                audit_ctx.record(&mut outcomes, idx, item, 0, "blocked", Some(reason))?;
+                audit_ctx.record(
+                    &mut outcomes,
+                    idx,
+                    item,
+                    0,
+                    "blocked",
+                    Some(reason),
+                    Some("blocked"),
+                )?;
+                continue;
+            }
+            Err(AppError::NotFound(p)) => {
+                failed += 1;
+                audit_ctx.record(
+                    &mut outcomes,
+                    idx,
+                    item,
+                    0,
+                    "failed",
+                    Some(AppError::NotFound(p).to_string()),
+                    Some("path_not_found"),
+                )?;
                 continue;
             }
             Err(err) => {
                 failed += 1;
-                audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(err.to_string()))?;
+                audit_ctx.record(
+                    &mut outcomes,
+                    idx,
+                    item,
+                    0,
+                    "failed",
+                    Some(err.to_string()),
+                    Some("io_error"),
+                )?;
                 continue;
             }
         };
@@ -366,6 +486,7 @@ where
                         size_bytes,
                         "permanently_deleted",
                         None,
+                        None,
                     )?;
                 }
                 Err(err) if plan.schedule_reboot_if_locked => {
@@ -382,6 +503,7 @@ where
                                     "Locked right now ({}); scheduled deletion on next reboot",
                                     err
                                 )),
+                                None,
                             )?;
                         }
                         Err(reboot_err) => {
@@ -396,33 +518,87 @@ where
                                     "Force delete failed ({}); reboot schedule failed ({})",
                                     err, reboot_err
                                 )),
+                                Some("force_delete_failed"),
                             )?;
                         }
                     }
                 }
                 Err(err) => {
                     failed += 1;
-                    audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(err.to_string()))?;
-                }
-            }
-        } else {
-            match trash::delete(&validated.trash_path) {
-                Ok(()) => {
-                    succeeded += 1;
-                    bytes_freed = bytes_freed.saturating_add(size_bytes);
                     audit_ctx.record(
                         &mut outcomes,
                         idx,
                         item,
-                        size_bytes,
-                        "moved_to_recycle_bin",
-                        None,
+                        0,
+                        "failed",
+                        Some(err.to_string()),
+                        Some("force_delete_failed"),
                     )?;
                 }
-                Err(err) => {
-                    failed += 1;
-                    let msg = AppError::TrashError(err.to_string()).to_string();
-                    audit_ctx.record(&mut outcomes, idx, item, 0, "failed", Some(msg))?;
+            }
+        } else {
+            let mut recycle_preflight_err: Option<String> = None;
+            if let Some(drive_root) = extract_drive_root(&validated.trash_path) {
+                let (max_bytes, disabled) =
+                    crate::scanner::query_drive_recycle_bin_limit(&drive_root);
+                let drive_label = drive_root.trim_end_matches('\\');
+                if disabled {
+                    recycle_preflight_err = Some(format!(
+                        "Recycle Bin is disabled on drive {}. Retry with Force Delete (Permanent) to erase it.",
+                        drive_label
+                    ));
+                } else if let Some(limit) = max_bytes {
+                    if limit > 0 && size_bytes > limit {
+                        recycle_preflight_err = Some(format!(
+                            "Item ({}) exceeds the Recycle Bin limit on drive {} ({}). Retry with Force Delete (Permanent) to erase it.",
+                            format_bytes_human(size_bytes),
+                            drive_label,
+                            format_bytes_human(limit)
+                        ));
+                    }
+                }
+            }
+
+            if let Some(msg) = recycle_preflight_err {
+                failed += 1;
+                audit_ctx.record(
+                    &mut outcomes,
+                    idx,
+                    item,
+                    0,
+                    "failed",
+                    Some(msg),
+                    Some("recycle_bin_too_large"),
+                )?;
+            } else {
+                match trash::delete(&validated.trash_path) {
+                    Ok(()) => {
+                        succeeded += 1;
+                        bytes_freed = bytes_freed.saturating_add(size_bytes);
+                        audit_ctx.record(
+                            &mut outcomes,
+                            idx,
+                            item,
+                            size_bytes,
+                            "moved_to_recycle_bin",
+                            None,
+                            None,
+                        )?;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        let (code, msg) =
+                            classify_trash_error(&err.to_string(), &validated.trash_path);
+                        audit_ctx.record(
+                            &mut outcomes,
+                            idx,
+                            item,
+                            0,
+                            "failed",
+                            Some(msg),
+                            Some(code),
+                        )?;
+                    }
                 }
             }
         }
@@ -655,5 +831,69 @@ mod tests {
         assert_eq!(report.blocked, 1);
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.outcomes[0].status, "blocked");
+        assert_eq!(report.outcomes[0].failure_code.as_deref(), Some("blocked"));
+    }
+
+    #[test]
+    fn deduplicates_descendants_covered_by_staged_parent_directory() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+        let parent_dir = tmp.path().join("course_pack");
+        let child_dir = parent_dir.join("chapter1");
+        fs::create_dir_all(&child_dir).unwrap();
+        let child_file = child_dir.join("video.mp4");
+        fs::write(&child_file, b"video bytes").unwrap();
+
+        let plan = CleanupPlan {
+            items: vec![
+                CleanupItem {
+                    path: parent_dir.to_string_lossy().to_string(),
+                    expected_size_bytes: 11,
+                    is_dir: true,
+                    source: "storage_explorer".to_string(),
+                },
+                CleanupItem {
+                    path: child_dir.to_string_lossy().to_string(),
+                    expected_size_bytes: 11,
+                    is_dir: true,
+                    source: "storage_explorer".to_string(),
+                },
+                CleanupItem {
+                    path: child_file.to_string_lossy().to_string(),
+                    expected_size_bytes: 11,
+                    is_dir: false,
+                    source: "largest_files".to_string(),
+                },
+            ],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "force_permanent".to_string(),
+            force_confirmed: true,
+            schedule_reboot_if_locked: false,
+        };
+
+        let report = execute_cleanup_plan(plan, &audit_path).unwrap();
+        assert_eq!(report.total_requested, 1);
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(!parent_dir.exists());
+    }
+
+    #[test]
+    fn classifies_recycle_bin_capacity_and_long_path_errors() {
+        let normal = Path::new(r"D:\Courses\file.mp4");
+        let (code1, msg1) = classify_trash_error("HRESULT 0x80270022 while moving", normal);
+        assert_eq!(code1, "recycle_bin_too_large");
+        assert!(msg1.contains("Force Delete (Permanent)"));
+
+        let (code2, _) = classify_trash_error("File is too large for Recycle Bin", normal);
+        assert_eq!(code2, "recycle_bin_too_large");
+
+        let long_str = format!(r"D:\{}", "a".repeat(260));
+        let (code3, _) = classify_trash_error("Unknown COM failure", Path::new(&long_str));
+        assert_eq!(code3, "recycle_bin_too_large");
+
+        let (code4, _) = classify_trash_error("Sharing violation", normal);
+        assert_eq!(code4, "trash_error");
     }
 }

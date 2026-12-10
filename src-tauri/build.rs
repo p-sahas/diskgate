@@ -33,7 +33,9 @@ fn main() {
 
     if is_release && is_windows {
         let attrs = tauri_build::Attributes::new().windows_attributes(
-            tauri_build::WindowsAttributes::new().app_manifest(RELEASE_WINDOWS_MANIFEST),
+            tauri_build::WindowsAttributes::new()
+                .app_manifest(RELEASE_WINDOWS_MANIFEST)
+                .window_icon_path("icons/icon.ico"),
         );
         if let Err(err) = tauri_build::try_build(attrs) {
             panic!("failed to run tauri-build with admin manifest: {err}");

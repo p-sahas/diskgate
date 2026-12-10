@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Maximize2, X } from "lucide-react";
 import { AppManager } from "./components/AppManager";
 import { AuditLog } from "./components/AuditLog";
 import {
@@ -36,6 +36,7 @@ import type {
   AuditLogEntry,
   CleanupProgress,
   CleanupReport,
+  DeleteMode,
   DriveInfo,
   FolderListing,
   NavTab,
@@ -83,11 +84,19 @@ export function App() {
 
   const [stagedItems, setStagedItems] = useState<StagedItem[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmMinimized, setConfirmMinimized] = useState(false);
+  const confirmMinimizedRef = useRef(false);
+  confirmMinimizedRef.current = confirmMinimized;
   const [executingCleanup, setExecutingCleanup] = useState(false);
+  const [activeDeleteItems, setActiveDeleteItems] = useState<StagedItem[]>([]);
+  const [activeDeleteMode, setActiveDeleteMode] =
+    useState<DeleteMode>("recycle_bin");
   const [cleanupProgress, setCleanupProgress] =
     useState<CleanupProgress | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [lastReport, setLastReport] = useState<CleanupReport | null>(null);
+  const [cleanupDoneBanner, setCleanupDoneBanner] =
+    useState<CleanupReport | null>(null);
   const [deletedBatch, setDeletedBatch] = useState<{
     id: number;
     paths: string[];
@@ -348,38 +357,66 @@ export function App() {
     setStagedItems((prev) => prev.filter((i) => i.path !== path));
   }, []);
 
-  const handleOpenConfirmModal = useCallback(() => {
-    setCleanupError(null);
-    setConfirmOpen(true);
+  const handleUnstageMany = useCallback((paths: string[]) => {
+    if (paths.length === 0) return;
+    const targetSet = new Set(paths);
+    setStagedItems((prev) => prev.filter((i) => !targetSet.has(i.path)));
   }, []);
 
-  const handleRequestDeleteItem = useCallback((item: StagedItem) => {
-    setStagedItems((prev) => {
-      if (prev.some((i) => i.path === item.path)) {
-        return prev;
-      }
-      return [...prev, item];
-    });
-    setCleanupError(null);
-    setConfirmOpen(true);
+  const handleClearStaged = useCallback(() => {
+    setStagedItems([]);
   }, []);
+
+  const handleOpenConfirmModal = useCallback(() => {
+    if (executingCleanup) {
+      setConfirmMinimized(false);
+      setConfirmOpen(true);
+      return;
+    }
+    setCleanupError(null);
+    setConfirmMinimized(false);
+    setConfirmOpen(true);
+  }, [executingCleanup]);
+
+  const handleRequestDeleteItem = useCallback(
+    (item: StagedItem) => {
+      setStagedItems((prev) => {
+        if (prev.some((i) => i.path === item.path)) {
+          return prev;
+        }
+        return [...prev, item];
+      });
+      if (!executingCleanup) {
+        setCleanupError(null);
+      }
+      setConfirmMinimized(false);
+      setConfirmOpen(true);
+    },
+    [executingCleanup]
+  );
 
   const handleConfirmCleanup = useCallback(
     async (opts: ConfirmExecuteOptions) => {
-      if (stagedItems.length === 0) return;
+      if (executingCleanup || stagedItems.length === 0) return;
       const previousPath = currentListing?.current_path;
+      const batchItems = [...stagedItems];
+      const submittedPaths = new Set(batchItems.map((i) => i.path));
+
+      setActiveDeleteItems(batchItems);
+      setActiveDeleteMode(opts.deleteMode);
+      setCleanupDoneBanner(null);
       setExecutingCleanup(true);
       setCleanupProgress({
         completed: 0,
-        total: stagedItems.length,
-        current_path: stagedItems[0]?.path ?? "",
+        total: batchItems.length,
+        current_path: batchItems[0]?.path ?? "",
         mode: opts.deleteMode,
       });
       setCleanupError(null);
 
       try {
         const report = await executeCleanupPlan({
-          items: stagedItems.map((item) => ({
+          items: batchItems.map((item) => ({
             path: item.path,
             expected_size_bytes: item.size,
             is_dir: item.is_dir,
@@ -407,9 +444,23 @@ export function App() {
             paths: removed,
           }));
         }
-        setStagedItems([]);
+
+        setStagedItems((prev) =>
+          prev.filter((i) => !submittedPaths.has(i.path))
+        );
+        setExecutingCleanup(false);
+        setCleanupProgress(null);
+        setActiveDeleteItems([]);
         setConfirmOpen(false);
-        selectTab("queue");
+
+        if (confirmMinimizedRef.current) {
+          setConfirmMinimized(false);
+          setCleanupDoneBanner(report);
+        } else {
+          setConfirmMinimized(false);
+          selectTab("queue");
+        }
+
         await Promise.all([loadAudit(), loadDrives()]);
 
         if (scanSummary?.root_path) {
@@ -431,12 +482,15 @@ export function App() {
         }
       } catch (err) {
         setCleanupError(extractErrorMessage(err));
-      } finally {
         setExecutingCleanup(false);
         setCleanupProgress(null);
+        setActiveDeleteItems([]);
+        setConfirmMinimized(false);
+        setConfirmOpen(true);
       }
     },
     [
+      executingCleanup,
       stagedItems,
       currentListing?.current_path,
       selectTab,
@@ -494,24 +548,64 @@ export function App() {
             )}
           </div>
 
-          {stagedItems.length > 0 && activeTab !== "queue" && (
-            <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2">
+            {executingCleanup && confirmMinimized && (
               <button
                 type="button"
-                onClick={() => selectTab("queue")}
-                className="h-8 rounded-md border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums"
+                onClick={() => setConfirmMinimized(false)}
+                title="Expand deletion progress"
+                className="inline-flex h-8 items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-100 hover:bg-zinc-800 tabular-nums"
               >
-                Queue: {stagedItems.length} ({formatBytes(stagedBytes)})
+                <span
+                  className={`h-2 w-2 animate-pulse rounded-full ${
+                    activeDeleteMode === "force_permanent"
+                      ? "bg-rose-500"
+                      : "bg-zinc-200"
+                  }`}
+                />
+                <span>
+                  {activeDeleteMode === "force_permanent"
+                    ? "Force deleting"
+                    : "Recycling"}{" "}
+                  {(() => {
+                    const total =
+                      cleanupProgress?.total ?? activeDeleteItems.length;
+                    const done = Math.min(
+                      (cleanupProgress?.completed ?? 0) + 1,
+                      total
+                    );
+                    return `${done} / ${total}`;
+                  })()}
+                </span>
               </button>
-              <button
-                type="button"
-                onClick={handleOpenConfirmModal}
-                className="h-8 rounded-md bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
-              >
-                Delete ({stagedItems.length})…
-              </button>
-            </div>
-          )}
+            )}
+
+            {stagedItems.length > 0 && activeTab !== "queue" && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleClearStaged}
+                  className="h-8 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTab("queue")}
+                  className="h-8 rounded-md border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums"
+                >
+                  Queue: {stagedItems.length} ({formatBytes(stagedBytes)})
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenConfirmModal}
+                  className="h-8 rounded-md bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  Delete ({stagedItems.length})…
+                </button>
+              </>
+            )}
+          </div>
         </header>
 
         {/* Keep-alive Tab Views wrapped in ErrorBoundary */}
@@ -538,12 +632,16 @@ export function App() {
               scanError={scanError}
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}
+              stagedBytes={stagedBytes}
               onScanPath={(path) => void handleScanPath(path)}
               onRefreshFolder={(path) => void handleRefreshCurrentFolder(path)}
               onCancelScan={() => void handleCancelScan()}
               onPickFolder={handlePickFolder}
               onNavigateFolder={(path) => void handleNavigateFolder(path)}
               onToggleStage={handleToggleStage}
+              onStageMany={handleStageMany}
+              onUnstageMany={handleUnstageMany}
+              onClearStaged={handleClearStaged}
               onRequestDeleteItem={handleRequestDeleteItem}
               onOpenConfirmModal={handleOpenConfirmModal}
             />
@@ -556,6 +654,8 @@ export function App() {
               deletedBatch={deletedBatch}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
+              onUnstageMany={handleUnstageMany}
+              onClearStaged={handleClearStaged}
               onRequestDeleteItem={handleRequestDeleteItem}
               onOpenConfirmModal={handleOpenConfirmModal}
             />
@@ -569,6 +669,8 @@ export function App() {
               deletedBatch={deletedBatch}
               onToggleStage={handleToggleStage}
               onStageMany={handleStageMany}
+              onUnstageMany={handleUnstageMany}
+              onClearStaged={handleClearStaged}
               onRequestDeleteItem={handleRequestDeleteItem}
               onOpenConfirmModal={handleOpenConfirmModal}
             />
@@ -578,7 +680,11 @@ export function App() {
             <AppManager
               isActive={activeTab === "apps"}
               stagedPaths={stagedPaths}
+              stagedCount={stagedItems.length}
               onToggleStage={handleToggleStage}
+              onStageMany={handleStageMany}
+              onUnstageMany={handleUnstageMany}
+              onOpenConfirmModal={handleOpenConfirmModal}
               onRefreshAudit={() => void loadAudit()}
             />
           </div>
@@ -586,7 +692,9 @@ export function App() {
           <div className={activeTab === "startup" ? "block" : "hidden"}>
             <StartupManager
               isActive={activeTab === "startup"}
+              onStageMany={handleStageMany}
               onRequestDeleteItem={handleRequestDeleteItem}
+              onOpenConfirmModal={handleOpenConfirmModal}
               onRefreshAudit={() => void loadAudit()}
             />
           </div>
@@ -604,10 +712,7 @@ export function App() {
               lastReport={lastReport}
               onRemoveItem={handleRemoveStaged}
               onClearQueue={() => setStagedItems([])}
-              onOpenConfirmModal={() => {
-                setCleanupError(null);
-                setConfirmOpen(true);
-              }}
+              onOpenConfirmModal={handleOpenConfirmModal}
               onGoToAuditLog={() => {
                 void loadAudit();
                 selectTab("audit");
@@ -629,15 +734,124 @@ export function App() {
 
       <ConfirmationModal
         open={confirmOpen}
-        items={stagedItems}
+        minimized={confirmMinimized}
+        items={executingCleanup ? activeDeleteItems : stagedItems}
         executing={executingCleanup}
         progress={cleanupProgress}
         errorMessage={cleanupError}
+        onMinimize={() => setConfirmMinimized(true)}
         onCancel={() => {
-          if (!executingCleanup) setConfirmOpen(false);
+          if (!executingCleanup) {
+            setConfirmMinimized(false);
+            setConfirmOpen(false);
+          }
         }}
         onConfirmExecute={(opts) => void handleConfirmCleanup(opts)}
       />
+
+      {executingCleanup && confirmMinimized && (
+        <div className="fixed bottom-4 right-4 z-40 w-80 rounded-xl border border-zinc-700 bg-[#111113] p-3.5 text-xs shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-zinc-100">
+              {activeDeleteMode === "force_permanent"
+                ? "Force deleting items…"
+                : "Moving to Recycle Bin…"}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmMinimized(false);
+                setConfirmOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              <Maximize2 className="h-3 w-3" />
+              Expand
+            </button>
+          </div>
+          <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400 tabular-nums">
+            <span className="truncate pr-2 font-mono">
+              {cleanupProgress?.current_path || "Working…"}
+            </span>
+            <span className="shrink-0 font-mono">
+              {(() => {
+                const total =
+                  cleanupProgress?.total ?? activeDeleteItems.length;
+                const done = Math.min(
+                  (cleanupProgress?.completed ?? 0) + 1,
+                  total
+                );
+                return `${done} / ${total}`;
+              })()}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className={`h-full transition-all duration-200 ${
+                activeDeleteMode === "force_permanent"
+                  ? "bg-rose-500"
+                  : "bg-zinc-200"
+              }`}
+              style={{
+                width: `${
+                  cleanupProgress && cleanupProgress.total > 0
+                    ? Math.max(
+                        8,
+                        Math.round(
+                          (cleanupProgress.completed / cleanupProgress.total) *
+                            100
+                        )
+                      )
+                    : 15
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {!executingCleanup && cleanupDoneBanner && (
+        <div className="fixed bottom-4 right-4 z-40 w-80 rounded-xl border border-zinc-700 bg-[#111113] p-3.5 text-xs shadow-2xl">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="font-semibold text-zinc-100">
+                Cleanup complete
+              </div>
+              <div className="mt-1 text-zinc-400 tabular-nums">
+                {cleanupDoneBanner.succeeded} succeeded
+                {cleanupDoneBanner.failed > 0
+                  ? ` · ${cleanupDoneBanner.failed} failed`
+                  : ""}
+                {cleanupDoneBanner.blocked > 0
+                  ? ` · ${cleanupDoneBanner.blocked} blocked`
+                  : ""}{" "}
+                · {formatBytes(cleanupDoneBanner.bytes_freed)} freed
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCleanupDoneBanner(null)}
+              aria-label="Dismiss cleanup notice"
+              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-2.5 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                void loadAudit();
+                selectTab("queue");
+                setCleanupDoneBanner(null);
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              View Report
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
