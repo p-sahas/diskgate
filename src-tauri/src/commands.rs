@@ -23,8 +23,9 @@ use crate::memory::{
     MemoryActionReport, MemorySnapshot, StandbyClearResult,
 };
 use crate::safety::executor::{
-    default_audit_log_path, execute_cleanup_plan_with_progress, read_audit_log, AuditLogEntry,
-    CleanupPlan, CleanupReport, CleanupState,
+    append_crash_log, default_audit_log_path, execute_cleanup_plan_with_progress,
+    extract_panic_message, read_audit_log, AuditLogEntry, CleanupPlan, CleanupReport,
+    CleanupState,
 };
 use crate::safety::guard::{
     find_git_containing_paths, preview_path_status, PathSafetyStatus,
@@ -200,9 +201,50 @@ pub async fn execute_cleanup_plan(
 
     let audit_path = default_audit_log_path()?;
     tauri::async_runtime::spawn_blocking(move || {
-        execute_cleanup_plan_with_progress(plan, &audit_path, |progress| {
-            let _ = app.emit("cleanup:progress", progress);
-        })
+        let handle = std::thread::Builder::new()
+            .name("diskgate-cleanup".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut last_emit: Option<std::time::Instant> = None;
+                    execute_cleanup_plan_with_progress(plan, &audit_path, |progress| {
+                        let should_emit = progress.completed == 0
+                            || progress.completed >= progress.total
+                            || last_emit
+                                .map(|prev| prev.elapsed().as_millis() >= 80)
+                                .unwrap_or(true);
+                        if should_emit {
+                            last_emit = Some(std::time::Instant::now());
+                            let _ = app.emit("cleanup:progress", progress);
+                        }
+                    })
+                }));
+
+                match attempt {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        let msg = extract_panic_message(&*payload);
+                        append_crash_log("cleanup_thread_panic", &msg);
+                        Err(AppError::Internal(format!(
+                            "Cleanup worker encountered an unexpected error: {}",
+                            msg
+                        )))
+                    }
+                }
+            })
+            .map_err(|e| AppError::Internal(format!("Failed to start cleanup thread: {}", e)))?;
+
+        match handle.join() {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = extract_panic_message(&*payload);
+                append_crash_log("cleanup_join_panic", &msg);
+                Err(AppError::Internal(format!(
+                    "Cleanup thread terminated unexpectedly: {}",
+                    msg
+                )))
+            }
+        }
     })
     .await
     .map_err(|e| AppError::Internal(format!("Cleanup execution task failed: {}", e)))?

@@ -536,14 +536,7 @@ export function App() {
             setScanSummary(refreshed.summary);
             setCurrentListing(refreshed.listing);
           } catch {
-            try {
-              const updated = await startScan(scanSummary.root_path);
-              setScanSummary(updated);
-              const rootListing = await getFolderChildren(updated.root_path);
-              setCurrentListing(rootListing);
-            } catch {
-              // Ignore post-cleanup refresh failure
-            }
+            // Ignore post-cleanup refresh failure rather than triggering a heavy full-drive rescan
           }
         }
       } catch (err) {

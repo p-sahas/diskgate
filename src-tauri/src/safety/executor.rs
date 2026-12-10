@@ -100,6 +100,59 @@ pub fn default_audit_log_path() -> Result<PathBuf, AppError> {
     Ok(base.join("DiskGate").join("audit_log.jsonl"))
 }
 
+pub fn append_crash_log(context: &str, message: &str) {
+    let Some(base) = dirs::data_local_dir() else {
+        return;
+    };
+    let log_path = base.join("DiskGate").join("crash.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = Utc::now().to_rfc3339();
+        let _ = writeln!(file, "{} [{}] {}", ts, context, message);
+    }
+}
+
+pub(crate) fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "Unknown internal panic".to_string()
+    }
+}
+
+#[cfg(windows)]
+struct StaComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl StaComGuard {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        // SAFETY: Initializes an STA COM apartment for the current thread; paired conditionally in `Drop`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balanced with the matching successful `CoInitializeEx` call on this exact thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 fn append_audit_entry(audit_log_path: &Path, entry: &AuditLogEntry) -> Result<(), AppError> {
     if let Some(parent) = audit_log_path.parent() {
         fs::create_dir_all(parent)?;
@@ -147,27 +200,62 @@ fn clear_readonly_attributes(path: &Path) {
     }
 }
 
-fn force_remove_tree(path: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    clear_readonly_attributes(path);
+fn force_remove_tree(root: &Path) -> std::io::Result<()> {
+    const MAX_TREE_DEPTH: usize = 512;
+    let mut stack: Vec<(PathBuf, bool, usize)> = vec![(root.to_path_buf(), false, 0)];
 
-    if is_symlink_or_junction(path, &meta) {
+    while let Some((current, visited_children, depth)) = stack.pop() {
+        if visited_children {
+            clear_readonly_attributes(&current);
+            fs::remove_dir(&current)?;
+            continue;
+        }
+
+        let meta = fs::symlink_metadata(&current)?;
+        clear_readonly_attributes(&current);
+
+        if is_symlink_or_junction(&current, &meta) {
+            if meta.is_dir() {
+                fs::remove_dir(&current)?;
+            } else {
+                fs::remove_file(&current)?;
+            }
+            continue;
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                fs::remove_dir(&current)?;
+                continue;
+            }
+        }
+
         if meta.is_dir() {
-            return fs::remove_dir(path);
+            if depth >= MAX_TREE_DEPTH {
+                return Err(std::io::Error::other(
+                    "Maximum directory nesting depth exceeded",
+                ));
+            }
+
+            let mut children = Vec::new();
+            for entry_res in fs::read_dir(&current)? {
+                let entry = entry_res?;
+                children.push(entry.path());
+            }
+
+            stack.push((current, true, depth));
+            for child in children {
+                stack.push((child, false, depth + 1));
+            }
+        } else {
+            fs::remove_file(&current)?;
         }
-        return fs::remove_file(path);
     }
 
-    if meta.is_dir() {
-        for entry_res in fs::read_dir(path)? {
-            let entry = entry_res?;
-            force_remove_tree(&entry.path())?;
-        }
-        clear_readonly_attributes(path);
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -392,6 +480,9 @@ where
         allow_git_override: plan.allow_git_override,
     };
 
+    #[cfg(windows)]
+    let _com_guard = (!is_force).then(StaComGuard::enter);
+
     let batch_dir_norms: HashSet<String> = plan
         .items
         .iter()
@@ -478,8 +569,11 @@ where
         };
 
         if is_force {
-            match force_remove_tree(&validated.canonical_path) {
-                Ok(()) => {
+            let force_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                force_remove_tree(&validated.canonical_path)
+            }));
+            match force_attempt {
+                Ok(Ok(())) => {
                     succeeded += 1;
                     bytes_freed = bytes_freed.saturating_add(size_bytes);
                     audit_ctx.record(RecordOutcome {
@@ -491,7 +585,7 @@ where
                         failure_code: None,
                     })?;
                 }
-                Err(err) if plan.schedule_reboot_if_locked => {
+                Ok(Err(err)) if plan.schedule_reboot_if_locked => {
                     match schedule_delete_on_reboot(&validated.trash_path) {
                         Ok(()) => {
                             succeeded += 1;
@@ -523,7 +617,7 @@ where
                         }
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     failed += 1;
                     audit_ctx.record(RecordOutcome {
                         idx,
@@ -532,6 +626,22 @@ where
                         status: "failed",
                         error: Some(err.to_string()),
                         failure_code: Some("force_delete_failed"),
+                    })?;
+                }
+                Err(payload) => {
+                    let panic_msg = extract_panic_message(&*payload);
+                    append_crash_log("cleanup_item_panic", &format!("{}: {}", item.path, panic_msg));
+                    failed += 1;
+                    audit_ctx.record(RecordOutcome {
+                        idx,
+                        item,
+                        size_bytes: 0,
+                        status: "failed",
+                        error: Some(format!(
+                            "Internal error while force deleting item: {}",
+                            panic_msg
+                        )),
+                        failure_code: Some("internal_panic"),
                     })?;
                 }
             }
@@ -569,8 +679,11 @@ where
                     failure_code: Some("recycle_bin_too_large"),
                 })?;
             } else {
-                match trash::delete(&validated.trash_path) {
-                    Ok(()) => {
+                let trash_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    trash::delete(&validated.trash_path)
+                }));
+                match trash_attempt {
+                    Ok(Ok(())) => {
                         succeeded += 1;
                         bytes_freed = bytes_freed.saturating_add(size_bytes);
                         audit_ctx.record(RecordOutcome {
@@ -582,7 +695,7 @@ where
                             failure_code: None,
                         })?;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         failed += 1;
                         let (code, msg) =
                             classify_trash_error(&err.to_string(), &validated.trash_path);
@@ -593,6 +706,25 @@ where
                             status: "failed",
                             error: Some(msg),
                             failure_code: Some(code),
+                        })?;
+                    }
+                    Err(payload) => {
+                        let panic_msg = extract_panic_message(&*payload);
+                        append_crash_log(
+                            "cleanup_item_panic",
+                            &format!("{}: {}", item.path, panic_msg),
+                        );
+                        failed += 1;
+                        audit_ctx.record(RecordOutcome {
+                            idx,
+                            item,
+                            size_bytes: 0,
+                            status: "failed",
+                            error: Some(format!(
+                                "Internal error while recycling item: {}",
+                                panic_msg
+                            )),
+                            failure_code: Some("internal_panic"),
                         })?;
                     }
                 }
@@ -925,5 +1057,37 @@ mod tests {
             report.outcomes[0].failure_code.as_deref(),
             Some("git_protected")
         );
+    }
+
+    #[test]
+    fn force_delete_handles_deeply_nested_directory_iteratively() {
+        let tmp = TempDir::new().unwrap();
+        let audit_path = tmp.path().join("audit.jsonl");
+        let root_dir = tmp.path().join("deep_tree");
+        let mut cursor = root_dir.clone();
+        for level in 0..120 {
+            cursor = cursor.join(format!("l{}", level));
+        }
+        fs::create_dir_all(&cursor).unwrap();
+        fs::write(cursor.join("leaf.txt"), b"deep leaf").unwrap();
+
+        let plan = CleanupPlan {
+            items: vec![CleanupItem {
+                path: root_dir.to_string_lossy().to_string(),
+                expected_size_bytes: 9,
+                is_dir: true,
+                source: "storage_explorer".to_string(),
+            }],
+            confirmed_by_user: true,
+            allow_git_override: false,
+            delete_mode: "force_permanent".to_string(),
+            force_confirmed: true,
+            schedule_reboot_if_locked: false,
+        };
+
+        let report = execute_cleanup_plan(plan, &audit_path).unwrap();
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(!root_dir.exists());
     }
 }
