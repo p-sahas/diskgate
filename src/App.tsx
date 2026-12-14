@@ -109,7 +109,7 @@ export function App() {
   const [auditLogPath, setAuditLogPath] = useState("");
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [appMeta, setAppMeta] = useState<AppMeta>({
-    version: "0.2.0",
+    version: "0.3.0",
     is_elevated: false,
   });
 

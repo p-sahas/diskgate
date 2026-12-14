@@ -2,6 +2,23 @@
 
 All notable changes to DiskGate are documented in this file.
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **Multi-Select & Bulk Supervised Actions:** Added tri-state **Select All / Deselect**, row-click selection, and `Shift+Click` range selection across **Storage Explorer**, **Packages & Cache**, **Duplicates & Similar** (including global **Select All Extras (Keep 1st)**), **Applications**, and **Startup**.
+- **Batch Application & Startup Workflows:** **Applications** now supports a sequential **Guided Uninstall Queue** (preventing concurrent MSI collisions), supervised batch stale registry entry removal, and multi-app leftover scanning; **Startup** supports batch disable, batch registry removal, and staging selected Startup folder items.
+- **Minimizable Deletion Dialog:** Added **Minimize** controls (plus `Escape` / backdrop minimize during execution), a live top-bar progress pill, a floating bottom-right progress card, a dismissible completion banner, and batch isolation so items staged while minimized are preserved.
+- **Live Packages & Cache Scan Progress:** Added streamed rule progress (`smart_cleanup:progress`), live rule counter, progress bar, and **Cancel** button during Packages & Cache scans.
+- **Per-Drive Recycle Bin Capacity Detection & Force Retry:** Reads per-volume Recycle Bin limits (`BitBucket\Volume` registry configuration), warns in `ConfirmationModal` before exceeding capacity (with **Switch to Force Delete**), and adds **Retry Failed with Force Delete…** in Review Queue and completion notices.
+- **Bounded Preflight Nested `.git` Detection & Override Retry:** Automatically inspects staged folders for nested `.git` repositories (`check_staged_git_repos`) before confirmation so the supervised **Git Repository Override** checkbox appears upfront, and adds **Override & Retry .git Item(s)…** if items are blocked.
+- **New DiskGate Application & Installer Icon:** Generated multi-resolution PNG and `icon.ico` (`16x16` to `256x256`) assets wired into both `diskgate.exe` (`build.rs`) and the NSIS installer (`tauri.conf.json` `bundle.windows.nsis.installerIcon`).
+
+### Fixed & Hardened
+- **Mid-Deletion Crash Eliminations:** Held a persistent Windows STA COM apartment (`StaComGuard`) across the entire `recycle_bin` loop on a dedicated `8 MiB`-stack OS thread (`diskgate-cleanup`) rather than tearing down COM per item on Tokio worker threads.
+- **Iterative Force Delete:** Rewrote `force_remove_tree` iteratively on the heap (`MAX_TREE_DEPTH = 512`) to prevent call-stack overflows on deep trees and skip recursing into directory reparse points.
+- **Panic Isolation, IPC Throttling & Diagnostics:** Wrapped per-item deletion and worker execution in `catch_unwind`, throttled `cleanup:progress` emissions to `80 ms`, added best-effort panic logging to `%LOCALAPPDATA%\DiskGate\crash.log`, and added a React `ErrorBoundary`.
+- **Long-Path / Ancestor Deduplication & UI Responsiveness:** Added `\\?\` verbatim fallback lookup for `NotFound` paths > 260 chars or trailing spaces/dots, deduplicated child paths already covered by a staged parent folder in the same batch, converted blocking Tauri commands to `async` + `spawn_blocking`, added list pagination and larger ergonomic controls, and removed the post-delete full-drive rescan fallback.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
