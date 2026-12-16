@@ -10,7 +10,7 @@ All notable changes to DiskGate are documented in this file.
 - **Read-Only Folder Growth Snapshots:** Added a **Snapshots** sub-tab inside **Storage Explorer** to save scan checkpoints (top 250 folders at depth 1-3 in `%LOCALAPPDATA%\DiskGate\snapshots.json`), compare against the current scan or an earlier snapshot, and inspect `Grown` / `Shrunk` / `New` / `Removed` deltas.
 - **Context Menus & Keyboard Shortcuts:** Added reusable right-click context menus (`Stage / Unstage`, `Open Folder`, `Open in File Explorer`, `Copy Full Path`, `Delete (Review & Confirm)…`) across Explorer, Packages & Cache, Duplicates & Similar, and Empty & Broken, plus `Ctrl+A` (select all non-protected items in view) and `Delete` (open Confirmation Modal for staged items).
 - **Diagnostics & Crash Log Panel:** Added a **Diagnostics & Crash Log** sub-tab under **Audit Log** to inspect, copy, export, or explicitly clear `%LOCALAPPDATA%\DiskGate\crash.log`.
-- **Distribution & Read-Only Update Checker:** Added a read-only sidebar **Check Updates** control querying GitHub Releases (with CSP allowlisting for `https://api.github.com` and strict URL allowlisting on `open_external_url`), plus an optional `publish-winget` job in `.github/workflows/release.yml` for `vedantmgoyal9/winget-releaser@v2`.
+- **Distribution & Read-Only Update Checker:** Added a read-only sidebar **Check Updates** control querying GitHub Releases (with CSP allowlisting for `https://api.github.com` and strict URL allowlisting on `open_external_url`), plus an optional `publish-winget` job in `.github/workflows/release.yml` using Microsoft's official `wingetcreate` CLI (no third-party actions).
 
 ## [0.3.0] - 2026-12-14
 
