@@ -9,10 +9,12 @@ import type {
   CleanupProgress,
   CleanupReport,
   CleanupRulesFile,
+  CrashLogSnapshot,
   DriveInfo,
   DuplicateProgress,
   DuplicateScanResult,
   FolderListing,
+  HygieneScanResult,
   InstalledApp,
   LeftoverCandidate,
   MemoryActionReport,
@@ -26,6 +28,8 @@ import type {
   SimilarScanResult,
   SmartCleanupProgress,
   SmartScanResult,
+  SnapshotDiffResult,
+  SnapshotSummary,
   StandbyClearResult,
   StartupItem,
   UninstallLaunchResult,
@@ -92,11 +96,14 @@ export async function getCleanupRules(): Promise<CleanupRulesFile> {
 
 export async function scanSmartCleanup(
   searchRoots?: string[],
-  ignoreMinAge = false
+  ignoreMinAge = false,
+  disabledRuleIds?: string[]
 ): Promise<SmartScanResult> {
   return invoke<SmartScanResult>("scan_smart_cleanup", {
     searchRoots: searchRoots && searchRoots.length > 0 ? searchRoots : null,
     ignoreMinAge,
+    disabledRuleIds:
+      disabledRuleIds && disabledRuleIds.length > 0 ? disabledRuleIds : null,
   });
 }
 
@@ -248,6 +255,74 @@ export async function revealInExplorer(path: string): Promise<void> {
 
 export async function getAppMeta(): Promise<AppMeta> {
   return invoke<AppMeta>("get_app_meta");
+}
+
+export async function scanEmptyFolders(
+  path: string,
+  skipSystemDirs = true
+): Promise<HygieneScanResult> {
+  return invoke<HygieneScanResult>("scan_empty_folders", {
+    path,
+    skipSystemDirs,
+  });
+}
+
+export async function scanBrokenShortcuts(
+  path?: string | null
+): Promise<HygieneScanResult> {
+  return invoke<HygieneScanResult>("scan_broken_shortcuts", {
+    path: path ?? null,
+  });
+}
+
+export async function cancelHygieneScan(): Promise<void> {
+  return invoke<void>("cancel_hygiene_scan");
+}
+
+export async function saveScanSnapshot(
+  label?: string
+): Promise<SnapshotSummary> {
+  return invoke<SnapshotSummary>("save_scan_snapshot", {
+    label: label?.trim() ? label.trim() : null,
+  });
+}
+
+export async function listScanSnapshots(): Promise<SnapshotSummary[]> {
+  return invoke<SnapshotSummary[]>("list_scan_snapshots");
+}
+
+export async function compareSnapshotWithCurrent(
+  snapshotId: string
+): Promise<SnapshotDiffResult> {
+  return invoke<SnapshotDiffResult>("compare_snapshot_with_current", {
+    snapshotId,
+  });
+}
+
+export async function compareTwoSnapshots(
+  olderId: string,
+  newerId: string
+): Promise<SnapshotDiffResult> {
+  return invoke<SnapshotDiffResult>("compare_two_snapshots", {
+    olderId,
+    newerId,
+  });
+}
+
+export async function deleteScanSnapshot(snapshotId: string): Promise<boolean> {
+  return invoke<boolean>("delete_scan_snapshot", { snapshotId });
+}
+
+export async function getCrashLog(limit = 200): Promise<CrashLogSnapshot> {
+  return invoke<CrashLogSnapshot>("get_crash_log", { limit });
+}
+
+export async function clearCrashLog(confirmedByUser: boolean): Promise<void> {
+  return invoke<void>("clear_crash_log", { confirmedByUser });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
 }
 
 export async function listenDuplicateProgress(

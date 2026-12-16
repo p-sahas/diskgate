@@ -184,3 +184,115 @@ rules:
     description: "Pytest local test cache directories."
     match_dir_name: ".pytest_cache"
     min_age_days: 7
+
+  - id: go_build_cache
+    name: "Go Build Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Compiled Go build artifacts cached in LocalAppData."
+    paths:
+      - "%LOCALAPPDATA%/go-build"
+
+  - id: go_mod_cache
+    name: "Go Module Download Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Downloaded Go module archives cached in GOPATH."
+    paths:
+      - "%USERPROFILE%/go/pkg/mod/cache"
+
+  - id: composer_cache
+    name: "PHP Composer Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached PHP Composer package downloads."
+    paths:
+      - "%LOCALAPPDATA%/Composer"
+
+  - id: poetry_cache
+    name: "Python Poetry Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Cached Python wheels and virtualenvs metadata stored by Poetry."
+    paths:
+      - "%LOCALAPPDATA%/pypoetry/Cache"
+
+  - id: bun_cache
+    name: "Bun Package Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Global Bun package installation cache."
+    paths:
+      - "%USERPROFILE%/.bun/install/cache"
+
+  - id: deno_cache
+    name: "Deno Cache"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Downloaded Deno remote modules and TypeScript compilation cache."
+    paths:
+      - "%LOCALAPPDATA%/deno"
+
+  - id: playwright_browsers
+    name: "Playwright Browser Binaries"
+    category: "dev_cache"
+    risk: "review"
+    description: "Downloaded headless Chromium, Firefox, and WebKit browser builds for Playwright."
+    paths:
+      - "%LOCALAPPDATA%/ms-playwright"
+
+  - id: ollama_models
+    name: "Ollama Local Models"
+    category: "ml_cache"
+    risk: "caution"
+    description: "Locally pulled LLM weights stored by Ollama. Re-downloading takes significant bandwidth."
+    paths:
+      - "%USERPROFILE%/.ollama/models"
+
+  - id: lm_studio_models
+    name: "LM Studio Local Models"
+    category: "ml_cache"
+    risk: "caution"
+    description: "Locally downloaded GGUF/ML weights stored by LM Studio."
+    paths:
+      - "%USERPROFILE%/.cache/lm-studio/models"
+
+  - id: firefox_cache
+    name: "Mozilla Firefox Disk Cache"
+    category: "browser_cache"
+    risk: "safe"
+    description: "Temporary cached web assets across Firefox profiles."
+    paths:
+      - "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/cache2"
+
+  - id: windows_crash_dumps
+    name: "Windows Local Crash Dumps"
+    category: "os_junk"
+    risk: "safe"
+    description: "Local application memory crash dump (.dmp) files."
+    paths:
+      - "%LOCALAPPDATA%/CrashDumps"
+
+  - id: windows_d3d_shader_cache
+    name: "Direct3D Shader Cache"
+    category: "os_junk"
+    risk: "safe"
+    description: "Compiled Direct3D shader cache files regenerated automatically by GPU drivers."
+    paths:
+      - "%LOCALAPPDATA%/D3DSCache"
+
+  - id: stale_vite_cache
+    name: "Stale Vite .vite/ Caches"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Pre-bundled dependency caches created by Vite."
+    match_dir_name: ".vite"
+    min_age_days: 7
+
+  - id: stale_angular_cache
+    name: "Stale Angular .angular/ Caches"
+    category: "dev_cache"
+    risk: "safe"
+    description: "Persistent Angular CLI build caches not modified in over 14 days."
+    match_dir_name: ".angular"
+    min_age_days: 14

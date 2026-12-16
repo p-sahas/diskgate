@@ -1,5 +1,8 @@
-import type { NavTab } from "../types/diskgate";
+import { useState } from "react";
+import type { NavTab, UpdateCheckResult } from "../types/diskgate";
 import { formatBytes } from "../lib/format";
+import { openExternalUrl } from "../lib/tauri";
+import { checkForUpdates } from "../lib/updates";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -37,6 +40,7 @@ export function Sidebar({
         { id: "explorer", label: "Explorer" },
         { id: "cleanup", label: "Packages & Cache" },
         { id: "duplicates", label: "Duplicates & Similar" },
+        { id: "hygiene", label: "Empty & Broken" },
       ],
     },
     {
@@ -59,6 +63,24 @@ export function Sidebar({
       ],
     },
   ];
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const handleCheckUpdates = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await checkForUpdates(appVersion);
+      setUpdateInfo(info);
+    } catch {
+      setUpdateError("Offline or unavailable");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   return (
     <aside className="flex h-full w-56 shrink-0 flex-col border-r border-zinc-800/90 bg-[#111113]">
@@ -131,6 +153,33 @@ export function Sidebar({
           >
             {isElevated ? "Admin" : "Standard"}
           </span>
+        </div>
+
+        <div className="flex items-center justify-between pt-0.5 text-[10px]">
+          {updateInfo?.updateAvailable ? (
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(updateInfo.releaseUrl)}
+              className="font-medium text-emerald-300 hover:underline"
+            >
+              v{updateInfo.latestVersion} available
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleCheckUpdates()}
+              disabled={checkingUpdate}
+              className="text-zinc-500 hover:text-zinc-300 disabled:opacity-50"
+            >
+              {checkingUpdate
+                ? "Checking…"
+                : updateError
+                ? updateError
+                : updateInfo
+                ? "Up to date"
+                : "Check Updates"}
+            </button>
+          )}
         </div>
       </div>
     </aside>

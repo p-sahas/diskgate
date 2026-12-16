@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
-import type { AuditLogEntry } from "../types/diskgate";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AuditLogEntry, CrashLogSnapshot } from "../types/diskgate";
 import { formatBytes, formatIsoTimestamp } from "../lib/format";
+import { clearCrashLog, extractErrorMessage, getCrashLog } from "../lib/tauri";
 
 interface AuditLogProps {
   entries: AuditLogEntry[];
@@ -82,9 +83,51 @@ export function AuditLog({
   loading,
   onRefresh,
 }: AuditLogProps) {
+  const [subTab, setSubTab] = useState<"audit" | "diagnostics">("audit");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState<string>("");
+
+  const [crashSnapshot, setCrashSnapshot] = useState<CrashLogSnapshot | null>(
+    null
+  );
+  const [loadingCrash, setLoadingCrash] = useState(false);
+  const [crashError, setCrashError] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [confirmClearChecked, setConfirmClearChecked] = useState(false);
+  const [clearingCrash, setClearingCrash] = useState(false);
+
+  const loadCrashLog = useCallback(async () => {
+    setLoadingCrash(true);
+    setCrashError(null);
+    try {
+      const snap = await getCrashLog(200);
+      setCrashSnapshot(snap);
+    } catch (err) {
+      setCrashError(extractErrorMessage(err));
+    } finally {
+      setLoadingCrash(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCrashLog();
+  }, [loadCrashLog]);
+
+  const handleConfirmClearCrash = async () => {
+    if (!confirmClearChecked) return;
+    setClearingCrash(true);
+    setCrashError(null);
+    try {
+      await clearCrashLog(true);
+      setConfirmClearOpen(false);
+      await loadCrashLog();
+    } catch (err) {
+      setCrashError(extractErrorMessage(err));
+    } finally {
+      setClearingCrash(false);
+    }
+  };
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -179,7 +222,57 @@ export function AuditLog({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3">
+      {/* Sub-tab Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/30 px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSubTab("audit")}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              subTab === "audit"
+                ? "bg-zinc-100 text-zinc-950"
+                : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+            }`}
+          >
+            Audit History ({entries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSubTab("diagnostics");
+              void loadCrashLog();
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              subTab === "diagnostics"
+                ? "bg-zinc-100 text-zinc-950"
+                : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+            }`}
+          >
+            <span>Diagnostics &amp; Crash Log</span>
+            {crashSnapshot && crashSnapshot.lines.length > 0 && (
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                  subTab === "diagnostics"
+                    ? "bg-zinc-900 text-zinc-100"
+                    : "bg-amber-500/20 text-amber-300"
+                }`}
+              >
+                {crashSnapshot.lines.length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <span className="text-xs text-zinc-500">
+          {subTab === "audit"
+            ? "Append-only JSONL action record"
+            : "Local panic & internal error diagnostics"}
+        </span>
+      </div>
+
+      {subTab === "audit" ? (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3">
         <div className="flex min-w-[200px] flex-1 flex-wrap items-center gap-2">
           <input
             type="text"
@@ -306,6 +399,143 @@ export function AuditLog({
           {entries.length === 0
             ? "No audit entries recorded yet."
             : "No audit entries match your filters."}
+        </div>
+      )}
+        </>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-3 text-xs">
+            <div className="min-w-0">
+              <div className="font-mono text-[11px] text-zinc-400">
+                {crashSnapshot?.path || "%LOCALAPPDATA%\\DiskGate\\crash.log"}
+              </div>
+              {crashSnapshot && (
+                <div className="mt-0.5 text-zinc-500 tabular-nums">
+                  {crashSnapshot.lines.length} line(s) ·{" "}
+                  {formatBytes(crashSnapshot.size_bytes)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!crashSnapshot || crashSnapshot.lines.length === 0}
+                onClick={() => {
+                  if (!crashSnapshot) return;
+                  void navigator.clipboard?.writeText(
+                    crashSnapshot.lines.join("\n")
+                  );
+                }}
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                disabled={!crashSnapshot || crashSnapshot.lines.length === 0}
+                onClick={() => {
+                  if (!crashSnapshot) return;
+                  downloadBlob(
+                    crashSnapshot.lines.join("\r\n"),
+                    "text/plain;charset=utf-8",
+                    "diskgate-crash.log"
+                  );
+                }}
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                Export .log
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadCrashLog()}
+                disabled={loadingCrash}
+                className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                {loadingCrash ? "Refreshing…" : "Refresh"}
+              </button>
+              <button
+                type="button"
+                disabled={!crashSnapshot || crashSnapshot.lines.length === 0}
+                onClick={() => {
+                  setConfirmClearChecked(false);
+                  setConfirmClearOpen(true);
+                }}
+                className="rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+              >
+                Clear Log…
+              </button>
+            </div>
+          </div>
+
+          {crashError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+              {crashError}
+            </div>
+          )}
+
+          {crashSnapshot && crashSnapshot.lines.length > 0 ? (
+            <div className="max-h-[420px] overflow-y-auto rounded-lg border border-zinc-800/90 bg-[#0b0b0d] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+              {crashSnapshot.lines.map((line, idx) => (
+                <div
+                  key={`${idx}-${line.slice(0, 24)}`}
+                  className="border-b border-zinc-900/80 py-1 break-all last:border-b-0"
+                >
+                  {line}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-6 py-14 text-center text-xs text-zinc-500">
+              No crash or internal panic diagnostics recorded.
+            </div>
+          )}
+
+          {confirmClearOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+              role="dialog"
+              aria-modal="true"
+            >
+              <div className="w-full max-w-md rounded-xl border border-zinc-700 bg-[#111113] p-5 text-xs text-zinc-300 shadow-2xl">
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  Clear Crash Diagnostics Log
+                </h3>
+                <p className="mt-2 text-zinc-400">
+                  This clears the entries inside{" "}
+                  <span className="font-mono text-zinc-300">crash.log</span>.
+                  Your Audit Log history remains untouched.
+                </p>
+                <label className="mt-3.5 flex cursor-pointer items-start gap-2.5 rounded border border-zinc-800 bg-[#0b0b0d] p-3">
+                  <input
+                    type="checkbox"
+                    checked={confirmClearChecked}
+                    onChange={(e) => setConfirmClearChecked(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-zinc-200"
+                  />
+                  <span>I confirm clearing the local crash diagnostics log.</span>
+                </label>
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={clearingCrash}
+                    onClick={() => setConfirmClearOpen(false)}
+                    className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!confirmClearChecked || clearingCrash}
+                    onClick={() => void handleConfirmClearCrash()}
+                    className="rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                  >
+                    {clearingCrash ? "Clearing…" : "Clear Crash Log"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

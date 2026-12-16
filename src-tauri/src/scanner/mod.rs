@@ -1,3 +1,5 @@
+pub mod snapshots;
+
 use crate::error::AppError;
 use crate::safety::guard::{
     is_symlink_or_junction, normalize_windows_path, preview_path_status, strip_verbatim_prefix,

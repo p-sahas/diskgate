@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink, Trash2, X } from "lucide-react";
 import type {
   CleanupCandidate,
+  CleanupRule,
   SmartCleanupProgress,
   SmartScanResult,
   StagedItem,
@@ -16,14 +17,17 @@ import {
 import {
   cancelSmartCleanup,
   extractErrorMessage,
+  getCleanupRules,
   listenSmartCleanupProgress,
   pickFolderDialog,
   revealInExplorer,
   scanSmartCleanup,
 } from "../lib/tauri";
+import { ContextMenu, type ContextMenuAction } from "./ContextMenu";
 import { TriStateCheckbox } from "./TriStateCheckbox";
 
 interface SmartCleanupProps {
+  isActive: boolean;
   stagedPaths: Set<string>;
   stagedCount: number;
   deletedBatch: { id: number; paths: string[] } | null;
@@ -36,9 +40,11 @@ interface SmartCleanupProps {
 }
 
 const STORAGE_KEY_ROOTS = "diskgate.smartCleanupRoots";
+const STORAGE_KEY_DISABLED_RULES = "diskgate.disabledCleanupRules";
 const PAGE_SIZE = 100;
 
 export function SmartCleanup({
+  isActive,
   stagedPaths,
   stagedCount,
   deletedBatch,
@@ -68,7 +74,45 @@ export function SmartCleanup({
   const [error, setError] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
+  const [rules, setRules] = useState<CleanupRule[]>([]);
+  const [rulesOpen, setRulesOpen] = useState<boolean>(false);
+  const [disabledRuleIds, setDisabledRuleIds] = useState<Set<string>>(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY_DISABLED_RULES);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return new Set(parsed.filter((s) => typeof s === "string"));
+        }
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return new Set();
+  });
+  const [menuState, setMenuState] = useState<{
+    x: number;
+    y: number;
+    candidate: CleanupCandidate;
+  } | null>(null);
   const lastAnchorRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    void getCleanupRules()
+      .then((file) => setRules(file.rules))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY_DISABLED_RULES,
+        JSON.stringify(Array.from(disabledRuleIds))
+      );
+    } catch {
+      // Ignore storage error
+    }
+  }, [disabledRuleIds]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -130,7 +174,8 @@ export function SmartCleanup({
     try {
       const res = await scanSmartCleanup(
         rootsOverride ?? searchRoots,
-        ignoreMinAge
+        ignoreMinAge,
+        Array.from(disabledRuleIds)
       );
       setResult(res);
     } catch (err) {
@@ -250,6 +295,75 @@ export function SmartCleanup({
     lastAnchorRef.current = index;
   };
 
+  const enabledRulesCount = Math.max(
+    0,
+    rules.length - rules.filter((r) => disabledRuleIds.has(r.id)).length
+  );
+
+  const toggleRuleEnabled = (ruleId: string) => {
+    setDisabledRuleIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(ruleId)) next.delete(ruleId);
+      else next.add(ruleId);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "a") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const eligible = filteredCandidates.filter((c) => !c.is_protected);
+      if (eligible.length === 0) return;
+      e.preventDefault();
+      onStageMany(eligible.map(toStagedItem));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isActive, filteredCandidates, onStageMany]);
+
+  const menuActions: ContextMenuAction[] = menuState
+    ? [
+        {
+          id: "stage",
+          label: stagedPaths.has(menuState.candidate.path)
+            ? "Unstage Target"
+            : "Stage to Review Queue",
+          disabled: menuState.candidate.is_protected,
+          onSelect: () => onToggleStage(toStagedItem(menuState.candidate)),
+        },
+        {
+          id: "reveal",
+          label: "Open in File Explorer",
+          onSelect: () => void handleReveal(menuState.candidate.path),
+        },
+        {
+          id: "copy",
+          label: "Copy Full Path",
+          onSelect: () => {
+            void navigator.clipboard?.writeText(menuState.candidate.path);
+          },
+        },
+        {
+          id: "delete",
+          label: "Delete (Review & Confirm)…",
+          danger: true,
+          disabled: menuState.candidate.is_protected,
+          onSelect: () =>
+            onRequestDeleteItem(toStagedItem(menuState.candidate)),
+        },
+      ]
+    : [];
+
   const categories = [
     { id: "all", label: "All" },
     { id: "dev_cache", label: "Packages & Caches" },
@@ -300,6 +414,21 @@ export function SmartCleanup({
             />
             Include recent (ignore min age)
           </label>
+
+          {rules.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setRulesOpen((v) => !v)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums"
+            >
+              {rulesOpen ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              Rules ({enabledRulesCount} / {rules.length})
+            </button>
+          )}
         </div>
 
         {result && (
@@ -341,6 +470,91 @@ export function SmartCleanup({
               </button>
             </span>
           ))}
+        </div>
+      )}
+
+      {rulesOpen && rules.length > 0 && (
+        <div className="space-y-3 rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-zinc-100">
+                Cleanup Rules ({enabledRulesCount} of {rules.length} enabled)
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                Disable caution rules (such as local LLM model weights) or tools
+                you prefer not to scan.
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDisabledRuleIds(new Set())}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                Enable All
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cautionIds = rules
+                    .filter((r) => r.risk.toLowerCase() === "caution")
+                    .map((r) => r.id);
+                  setDisabledRuleIds((prev) => {
+                    const next = new Set(prev);
+                    for (const id of cautionIds) next.add(id);
+                    return next;
+                  });
+                }}
+                className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+              >
+                Disable Caution
+              </button>
+            </div>
+          </div>
+
+          <div className="grid max-h-60 grid-cols-1 gap-1.5 overflow-y-auto md:grid-cols-2">
+            {rules.map((rule) => {
+              const enabled = !disabledRuleIds.has(rule.id);
+              return (
+                <label
+                  key={rule.id}
+                  className={`flex cursor-pointer items-start gap-2.5 rounded border p-2 ${
+                    enabled
+                      ? "border-zinc-800 bg-[#0b0b0d]"
+                      : "border-zinc-900 bg-zinc-950/60 opacity-60"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={() => toggleRuleEnabled(rule.id)}
+                    className="mt-0.5 h-4 w-4 accent-zinc-200"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-zinc-200">
+                        {rule.name}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] capitalize ${
+                          rule.risk === "caution"
+                            ? "bg-amber-500/15 text-amber-300"
+                            : rule.risk === "review"
+                            ? "bg-zinc-800 text-zinc-300"
+                            : "bg-emerald-500/15 text-emerald-300"
+                        }`}
+                      >
+                        {rule.risk}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-zinc-500">
+                      {rule.description}
+                    </div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -501,6 +715,10 @@ export function SmartCleanup({
                             if (shouldIgnoreRowClick(e.target)) return;
                             handleSelectRow(idx, c, e.shiftKey);
                           }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMenuState({ x: e.clientX, y: e.clientY, candidate: c });
+                          }}
                           className={`hover:bg-zinc-800/35 ${
                             c.is_protected ? "" : "cursor-pointer"
                           } ${staged ? "bg-zinc-800/45" : ""}`}
@@ -622,12 +840,20 @@ export function SmartCleanup({
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-6 py-14 text-center text-xs text-zinc-500">
             Click &ldquo;Scan Packages &amp; Caches&rdquo; to detect{" "}
             <span className="font-mono text-zinc-400">
-              npm / pnpm / pip / uv / cargo / node_modules / .venv / venv / target
+              npm / pnpm / pip / uv / cargo / go / composer / ollama / node_modules / .venv / target
             </span>{" "}
             read-only.
           </div>
         )
       )}
+
+      <ContextMenu
+        open={Boolean(menuState)}
+        x={menuState?.x ?? 0}
+        y={menuState?.y ?? 0}
+        items={menuActions}
+        onClose={() => setMenuState(null)}
+      />
     </div>
   );
 }

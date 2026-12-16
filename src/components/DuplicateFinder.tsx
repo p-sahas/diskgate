@@ -33,6 +33,8 @@ import {
   revealInExplorer,
 } from "../lib/tauri";
 
+import { ContextMenu, type ContextMenuAction } from "./ContextMenu";
+
 interface DuplicateFinderProps {
   drives: DriveInfo[];
   stagedPaths: Set<string>;
@@ -113,6 +115,12 @@ export function DuplicateFinder({
     null
   );
   const [error, setError] = useState<string | null>(null);
+  const [menuState, setMenuState] = useState<{
+    x: number;
+    y: number;
+    item: StagedItem;
+    isProtected: boolean;
+  } | null>(null);
   const groupAnchorRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
@@ -665,6 +673,15 @@ export function DuplicateFinder({
                                   e.shiftKey
                                 );
                               }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setMenuState({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  item: duplicateFileToStaged(group, file),
+                                  isProtected: file.is_protected,
+                                });
+                              }}
                               className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs hover:bg-zinc-800/35 ${
                                 file.is_protected ? "" : "cursor-pointer"
                               } ${staged ? "bg-zinc-800/45" : ""}`}
@@ -893,6 +910,15 @@ export function DuplicateFinder({
                                 e.shiftKey
                               );
                             }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setMenuState({
+                                x: e.clientX,
+                                y: e.clientY,
+                                item: similarFileToStaged(group, file),
+                                isProtected: file.is_protected,
+                              });
+                            }}
                             className={`flex items-center justify-between gap-3 px-3.5 py-1.5 text-xs hover:bg-zinc-800/35 ${
                               file.is_protected ? "" : "cursor-pointer"
                             } ${staged ? "bg-zinc-800/45" : ""}`}
@@ -1020,6 +1046,45 @@ export function DuplicateFinder({
           </div>
         )
       )}
+      <ContextMenu
+        open={Boolean(menuState)}
+        x={menuState?.x ?? 0}
+        y={menuState?.y ?? 0}
+        items={
+          menuState
+            ? ([
+                {
+                  id: "stage",
+                  label: stagedPaths.has(menuState.item.path)
+                    ? "Unstage File"
+                    : "Stage to Review Queue",
+                  disabled: menuState.isProtected,
+                  onSelect: () => onToggleStage(menuState.item),
+                },
+                {
+                  id: "reveal",
+                  label: "Open in File Explorer",
+                  onSelect: () => void handleReveal(menuState.item.path),
+                },
+                {
+                  id: "copy",
+                  label: "Copy Full Path",
+                  onSelect: () => {
+                    void navigator.clipboard?.writeText(menuState.item.path);
+                  },
+                },
+                {
+                  id: "delete",
+                  label: "Delete (Review & Confirm)…",
+                  danger: true,
+                  disabled: menuState.isProtected,
+                  onSelect: () => onRequestDeleteItem(menuState.item),
+                },
+              ] satisfies ContextMenuAction[])
+            : []
+        }
+        onClose={() => setMenuState(null)}
+      />
     </div>
   );
 }

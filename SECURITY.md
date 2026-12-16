@@ -22,4 +22,5 @@ Please report vulnerabilities privately via GitHub Security Advisories on the re
 ## Safety Design Principles
 - **No silent/automatic deletion:** Every destructive action must pass through the Review Queue and explicit Confirmation Modal.
 - **Soft delete by default:** Deletions route through the OS Recycle Bin (`trash` crate) rather than permanent unlinking.
-- **Defense in depth:** Path canonicalization, junction checks, and denylist enforcement happen in the Rust backend regardless of frontend state.
+- **Defense in depth:** Path canonicalization, junction checks, denylist enforcement, and external URL allowlisting (`https://github.com/p-sahas/diskgate`) happen in the Rust backend regardless of frontend state.
+- **Local telemetry only:** Audit logs (`%LOCALAPPDATA%\DiskGate\audit_log.jsonl`), scan snapshots (`snapshots.json`), and crash diagnostics (`crash.log`) stay strictly local on the user's machine. The optional read-only update check fetches public release metadata from `https://api.github.com/repos/p-sahas/diskgate/releases/latest` only when clicked by the user.

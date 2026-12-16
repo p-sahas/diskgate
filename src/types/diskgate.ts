@@ -3,6 +3,7 @@ export type NavTab =
   | "explorer"
   | "cleanup"
   | "duplicates"
+  | "hygiene"
   | "apps"
   | "startup"
   | "memory"
@@ -449,4 +450,71 @@ export interface SimilarScanOptions {
 export interface AppMeta {
   version: string;
   is_elevated: boolean;
+}
+
+// --- v1.0.0: Empty Folders, Broken Shortcuts, Snapshots, Diagnostics & Updates ---
+
+export interface HygieneItem {
+  path: string;
+  name: string;
+  kind: "empty_folder" | "broken_shortcut" | string;
+  detail: string;
+  size_bytes: number;
+  modified_at: number | null;
+  is_dir: boolean;
+  is_protected: boolean;
+  is_git_repo: boolean;
+  protection_reason: string | null;
+}
+
+export interface HygieneScanResult {
+  mode: string;
+  roots: string[];
+  items_examined: number;
+  duration_ms: number;
+  items: HygieneItem[];
+}
+
+export interface SnapshotSummary {
+  id: string;
+  created_at: string;
+  root_path: string;
+  total_bytes: number;
+  total_files: number;
+  total_dirs: number;
+  label: string | null;
+  folder_count: number;
+}
+
+export interface FolderDeltaEntry {
+  path: string;
+  name: string;
+  before_bytes: number;
+  after_bytes: number;
+  delta_bytes: number;
+  status: "grown" | "shrunk" | "new" | "removed" | string;
+}
+
+export interface SnapshotDiffResult {
+  root_path: string;
+  older_label: string;
+  newer_label: string;
+  older_total_bytes: number;
+  newer_total_bytes: number;
+  total_delta_bytes: number;
+  entries: FolderDeltaEntry[];
+}
+
+export interface CrashLogSnapshot {
+  path: string;
+  lines: string[];
+  size_bytes: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
 }

@@ -626,6 +626,32 @@ pub fn open_windows_apps_settings() -> Result<(), AppError> {
     ))
 }
 
+/// Opens only strictly allowlisted official DiskGate GitHub URLs in the default browser.
+pub fn open_external_url(url: &str) -> Result<(), AppError> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/p-sahas/diskgate")
+        || trimmed.chars().any(|c| c.is_whitespace() || c == '"')
+    {
+        return Err(AppError::SafetyViolation {
+            path: trimmed.to_string(),
+            reason: "External URL is outside the allowlisted DiskGate GitHub repository"
+                .to_string(),
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        shell_execute_open(trimmed, None).map_err(AppError::Io)
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err(AppError::InvalidInput(
+            "Opening external URLs is only configured on Windows".to_string(),
+        ))
+    }
+}
+
 fn format_shell_params(args: &[String]) -> String {
     args.iter()
         .map(|arg| {

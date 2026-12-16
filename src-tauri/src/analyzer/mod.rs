@@ -1,3 +1,4 @@
+pub mod hygiene;
 pub mod similar;
 
 use crate::error::AppError;

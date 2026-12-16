@@ -9,6 +9,7 @@ import {
 import { DriveOverview } from "./components/DriveOverview";
 import { DuplicateFinder } from "./components/DuplicateFinder";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { HygieneScanner } from "./components/HygieneScanner";
 import { MemoryManager } from "./components/MemoryManager";
 import { ReviewQueue } from "./components/ReviewQueue";
 import { Sidebar } from "./components/Sidebar";
@@ -56,6 +57,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   explorer: "Explorer",
   cleanup: "Packages & Cache",
   duplicates: "Duplicates & Similar",
+  hygiene: "Empty & Broken",
   apps: "Applications",
   startup: "Startup",
   memory: "Memory",
@@ -109,7 +111,7 @@ export function App() {
   const [auditLogPath, setAuditLogPath] = useState("");
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [appMeta, setAppMeta] = useState<AppMeta>({
-    version: "0.3.0",
+    version: "1.0.0",
     is_elevated: false,
   });
 
@@ -197,6 +199,30 @@ export function App() {
       window.removeEventListener("mouseup", onMouseUp);
     };
   }, [goBack, goForward]);
+
+  useEffect(() => {
+    const onDeleteShortcut = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (confirmOpen || executingCleanup || stagedItems.length === 0) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setCleanupError(null);
+      setConfirmInitialMode("recycle_bin");
+      setConfirmMinimized(false);
+      setConfirmOpen(true);
+    };
+    window.addEventListener("keydown", onDeleteShortcut);
+    return () => window.removeEventListener("keydown", onDeleteShortcut);
+  }, [confirmOpen, executingCleanup, stagedItems.length]);
 
   const selectTab = useCallback(
     (tab: NavTab) => {
@@ -683,6 +709,7 @@ export function App() {
 
           <div className={activeTab === "explorer" ? "block" : "hidden"}>
             <StorageExplorer
+              isActive={activeTab === "explorer"}
               drives={drives}
               isScanning={isScanning}
               progress={scanProgress}
@@ -708,6 +735,7 @@ export function App() {
 
           <div className={activeTab === "cleanup" ? "block" : "hidden"}>
             <SmartCleanup
+              isActive={activeTab === "cleanup"}
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}
               deletedBatch={deletedBatch}
@@ -722,6 +750,22 @@ export function App() {
 
           <div className={activeTab === "duplicates" ? "block" : "hidden"}>
             <DuplicateFinder
+              drives={drives}
+              stagedPaths={stagedPaths}
+              stagedCount={stagedItems.length}
+              deletedBatch={deletedBatch}
+              onToggleStage={handleToggleStage}
+              onStageMany={handleStageMany}
+              onUnstageMany={handleUnstageMany}
+              onClearStaged={handleClearStaged}
+              onRequestDeleteItem={handleRequestDeleteItem}
+              onOpenConfirmModal={handleOpenConfirmModal}
+            />
+          </div>
+
+          <div className={activeTab === "hygiene" ? "block" : "hidden"}>
+            <HygieneScanner
+              isActive={activeTab === "hygiene"}
               drives={drives}
               stagedPaths={stagedPaths}
               stagedCount={stagedItems.length}

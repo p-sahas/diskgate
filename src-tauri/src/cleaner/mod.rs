@@ -506,14 +506,29 @@ pub fn scan_smart_cleanup(
 pub fn scan_smart_cleanup_with_progress<F>(
     search_roots: Option<Vec<String>>,
     ignore_min_age: bool,
+    disabled_rule_ids: Option<Vec<String>>,
     cancel_flag: &AtomicBool,
     on_progress: F,
 ) -> Result<SmartScanResult, AppError>
 where
     F: FnMut(SmartCleanupProgress),
 {
-    let rules_file = load_cleanup_rules()?;
-    scan_rules_with_progress(&rules_file, search_roots, ignore_min_age, cancel_flag, on_progress)
+    let mut rules_file = load_cleanup_rules()?;
+    if let Some(disabled) = disabled_rule_ids {
+        if !disabled.is_empty() {
+            let disabled_set: HashSet<String> = disabled.into_iter().collect();
+            rules_file
+                .rules
+                .retain(|rule| !disabled_set.contains(&rule.id));
+        }
+    }
+    scan_rules_with_progress(
+        &rules_file,
+        search_roots,
+        ignore_min_age,
+        cancel_flag,
+        on_progress,
+    )
 }
 
 #[cfg(test)]

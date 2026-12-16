@@ -100,18 +100,97 @@ pub fn default_audit_log_path() -> Result<PathBuf, AppError> {
     Ok(base.join("DiskGate").join("audit_log.jsonl"))
 }
 
-pub fn append_crash_log(context: &str, message: &str) {
-    let Some(base) = dirs::data_local_dir() else {
-        return;
-    };
-    let log_path = base.join("DiskGate").join("crash.log");
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashLogSnapshot {
+    pub path: String,
+    pub lines: Vec<String>,
+    pub size_bytes: u64,
+}
+
+pub fn default_crash_log_path() -> Result<PathBuf, AppError> {
+    let base = dirs::data_local_dir().ok_or_else(|| {
+        AppError::Internal("Could not resolve local application data directory".to_string())
+    })?;
+    Ok(base.join("DiskGate").join("crash.log"))
+}
+
+pub(crate) fn append_crash_log_to(log_path: &Path, context: &str, message: &str) {
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         let ts = Utc::now().to_rfc3339();
         let _ = writeln!(file, "{} [{}] {}", ts, context, message);
     }
+}
+
+pub fn append_crash_log(context: &str, message: &str) {
+    if let Ok(log_path) = default_crash_log_path() {
+        append_crash_log_to(&log_path, context, message);
+    }
+}
+
+pub(crate) fn read_crash_log_from(
+    log_path: &Path,
+    limit: usize,
+) -> Result<CrashLogSnapshot, AppError> {
+    let display_path = log_path.to_string_lossy().to_string();
+    if !log_path.exists() {
+        return Ok(CrashLogSnapshot {
+            path: display_path,
+            lines: Vec::new(),
+            size_bytes: 0,
+        });
+    }
+
+    let size_bytes = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    let file = fs::File::open(log_path)?;
+    let reader = BufReader::new(file);
+    let mut all_lines = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim_end().to_string();
+        if !trimmed.is_empty() {
+            all_lines.push(trimmed);
+        }
+    }
+
+    // Return newest entries first up to limit
+    all_lines.reverse();
+    if limit > 0 {
+        all_lines.truncate(limit);
+    }
+
+    Ok(CrashLogSnapshot {
+        path: display_path,
+        lines: all_lines,
+        size_bytes,
+    })
+}
+
+pub(crate) fn clear_crash_log_at(
+    log_path: &Path,
+    confirmed_by_user: bool,
+) -> Result<(), AppError> {
+    if !confirmed_by_user {
+        return Err(AppError::SafetyViolation {
+            path: log_path.to_string_lossy().to_string(),
+            reason: "Clearing crash diagnostics requires explicit confirmation".to_string(),
+        });
+    }
+    if log_path.exists() {
+        fs::write(log_path, "")?;
+    }
+    Ok(())
+}
+
+pub fn read_crash_log(limit: usize) -> Result<CrashLogSnapshot, AppError> {
+    let path = default_crash_log_path()?;
+    read_crash_log_from(&path, limit)
+}
+
+pub fn clear_crash_log(confirmed_by_user: bool) -> Result<(), AppError> {
+    let path = default_crash_log_path()?;
+    clear_crash_log_at(&path, confirmed_by_user)
 }
 
 pub(crate) fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1089,5 +1168,31 @@ mod tests {
         assert_eq!(report.succeeded, 1);
         assert_eq!(report.failed, 0);
         assert!(!root_dir.exists());
+    }
+
+    #[test]
+    fn appends_reads_and_clears_crash_log_with_confirmation() {
+        let tmp = TempDir::new().unwrap();
+        let crash_path = tmp.path().join("crash.log");
+
+        let empty = read_crash_log_from(&crash_path, 50).unwrap();
+        assert!(empty.lines.is_empty());
+        assert_eq!(empty.size_bytes, 0);
+
+        append_crash_log_to(&crash_path, "panic", "first line");
+        append_crash_log_to(&crash_path, "cleanup", "second line");
+
+        let snap = read_crash_log_from(&crash_path, 50).unwrap();
+        assert_eq!(snap.lines.len(), 2);
+        assert!(snap.lines[0].contains("second line"));
+        assert!(snap.lines[1].contains("first line"));
+        assert!(snap.size_bytes > 0);
+
+        let rejected = clear_crash_log_at(&crash_path, false);
+        assert!(matches!(rejected, Err(AppError::SafetyViolation { .. })));
+
+        clear_crash_log_at(&crash_path, true).unwrap();
+        let cleared = read_crash_log_from(&crash_path, 50).unwrap();
+        assert!(cleared.lines.is_empty());
     }
 }

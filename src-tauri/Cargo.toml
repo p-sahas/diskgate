@@ -1,6 +1,6 @@
 [package]
 name = "diskgate"
-version = "0.3.0"
+version = "1.0.0"
 description = "Open-source Windows-first disk analyzer, developer-cache cleaner, and supervised application manager"
 authors = ["DiskGate Contributors"]
 edition = "2021"

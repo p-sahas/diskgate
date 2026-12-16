@@ -8,6 +8,7 @@ pub mod safety;
 pub mod scanner;
 pub mod startup;
 
+use analyzer::hygiene::HygieneScannerState;
 use analyzer::DuplicateScannerState;
 use cleaner::SmartCleanupState;
 use safety::executor::CleanupState;
@@ -46,6 +47,7 @@ pub fn run() {
         .manage(DuplicateScannerState::default())
         .manage(SmartCleanupState::default())
         .manage(CleanupState::default())
+        .manage(HygieneScannerState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_drives,
             commands::start_scan,
@@ -78,6 +80,17 @@ pub fn run() {
             commands::cancel_duplicate_scan,
             commands::get_app_meta,
             commands::reveal_in_explorer,
+            commands::scan_empty_folders,
+            commands::scan_broken_shortcuts,
+            commands::cancel_hygiene_scan,
+            commands::save_scan_snapshot,
+            commands::list_scan_snapshots,
+            commands::compare_snapshot_with_current,
+            commands::compare_two_snapshots,
+            commands::delete_scan_snapshot,
+            commands::get_crash_log,
+            commands::clear_crash_log,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {

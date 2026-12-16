@@ -1,3 +1,7 @@
+use crate::analyzer::hygiene::{
+    scan_broken_shortcuts as run_scan_broken_shortcuts,
+    scan_empty_folders as run_scan_empty_folders, HygieneScanResult, HygieneScannerState,
+};
 use crate::analyzer::similar::{
     find_similar_files_with_progress, resolve_scan_roots, SimilarScanOptions, SimilarScanResult,
 };
@@ -7,6 +11,7 @@ use crate::analyzer::{
 };
 use crate::app_manager::{
     launch_app_uninstaller as run_launch_uninstaller, list_installed_apps as fetch_installed_apps,
+    open_external_url as launch_allowlisted_url,
     open_windows_apps_settings as launch_windows_apps_settings,
     remove_stale_app_entry as run_remove_stale_app_entry,
     scan_app_leftovers as find_app_leftovers, InstalledApp, LeftoverCandidate,
@@ -23,12 +28,17 @@ use crate::memory::{
     MemoryActionReport, MemorySnapshot, StandbyClearResult,
 };
 use crate::safety::executor::{
-    append_crash_log, default_audit_log_path, execute_cleanup_plan_with_progress,
-    extract_panic_message, read_audit_log, AuditLogEntry, CleanupPlan, CleanupReport,
-    CleanupState,
+    append_crash_log, clear_crash_log as run_clear_crash_log, default_audit_log_path,
+    execute_cleanup_plan_with_progress, extract_panic_message, read_audit_log,
+    read_crash_log as run_read_crash_log, AuditLogEntry, CleanupPlan, CleanupReport,
+    CleanupState, CrashLogSnapshot,
 };
 use crate::safety::guard::{
     find_git_containing_paths, preview_path_status, PathSafetyStatus,
+};
+use crate::scanner::snapshots::{
+    build_snapshot_from_index, delete_snapshot, diff_snapshots, get_snapshot_by_id,
+    list_snapshots, save_snapshot, SnapshotDiffResult, SnapshotSummary,
 };
 use crate::scanner::{
     get_children, list_drives, refresh_subtree, scan_directory, DriveInfo, FolderListing,
@@ -277,6 +287,7 @@ pub async fn scan_smart_cleanup(
     state: tauri::State<'_, SmartCleanupState>,
     search_roots: Option<Vec<String>>,
     ignore_min_age: Option<bool>,
+    disabled_rule_ids: Option<Vec<String>>,
 ) -> Result<SmartScanResult, AppError> {
     if state
         .is_scanning
@@ -295,9 +306,15 @@ pub async fn scan_smart_cleanup(
     let bypass_age = ignore_min_age.unwrap_or(false);
 
     tauri::async_runtime::spawn_blocking(move || {
-        run_smart_cleanup_with_progress(search_roots, bypass_age, &cancel_flag, |progress| {
-            let _ = app.emit("smart_cleanup:progress", progress);
-        })
+        run_smart_cleanup_with_progress(
+            search_roots,
+            bypass_age,
+            disabled_rule_ids,
+            &cancel_flag,
+            |progress| {
+                let _ = app.emit("smart_cleanup:progress", progress);
+            },
+        )
     })
     .await
     .map_err(|e| AppError::Internal(format!("Smart cleanup scan failed: {}", e)))?
@@ -647,6 +664,158 @@ pub async fn reveal_in_explorer(path: String) -> Result<(), AppError> {
     })
     .await
     .map_err(|e| AppError::Internal(format!("Explorer launch failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn scan_empty_folders(
+    state: tauri::State<'_, HygieneScannerState>,
+    path: String,
+    skip_system_dirs: Option<bool>,
+) -> Result<HygieneScanResult, AppError> {
+    if state
+        .is_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::ScanInProgress);
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_scanning),
+    };
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let skip_sys = skip_system_dirs.unwrap_or(true);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_scan_empty_folders(&path, skip_sys, &cancel_flag)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Empty folder scan failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn scan_broken_shortcuts(
+    state: tauri::State<'_, HygieneScannerState>,
+    path: Option<String>,
+) -> Result<HygieneScanResult, AppError> {
+    if state
+        .is_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(AppError::ScanInProgress);
+    }
+
+    let _reset_guard = ScanningResetGuard {
+        flag: Arc::clone(&state.is_scanning),
+    };
+
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        run_scan_broken_shortcuts(path.as_deref(), &cancel_flag)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Broken shortcut scan failed: {}", e)))?
+}
+
+#[tauri::command]
+pub fn cancel_hygiene_scan(state: tauri::State<'_, HygieneScannerState>) -> Result<(), AppError> {
+    state.cancel_flag.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_scan_snapshot(
+    state: tauri::State<'_, ScannerState>,
+    label: Option<String>,
+) -> Result<SnapshotSummary, AppError> {
+    let last_index = Arc::clone(&state.last_index);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = last_index
+            .read()
+            .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+        let index = guard.as_ref().ok_or_else(|| {
+            AppError::NotFound("No scan results available. Run a scan first.".to_string())
+        })?;
+        let snapshot = build_snapshot_from_index(index, label)?;
+        save_snapshot(snapshot)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Snapshot save failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn list_scan_snapshots() -> Result<Vec<SnapshotSummary>, AppError> {
+    tauri::async_runtime::spawn_blocking(list_snapshots)
+        .await
+        .map_err(|e| AppError::Internal(format!("Snapshot list failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn compare_snapshot_with_current(
+    state: tauri::State<'_, ScannerState>,
+    snapshot_id: String,
+) -> Result<SnapshotDiffResult, AppError> {
+    let last_index = Arc::clone(&state.last_index);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = last_index
+            .read()
+            .map_err(|_| AppError::Internal("Failed to acquire scan index lock".to_string()))?;
+        let index = guard.as_ref().ok_or_else(|| {
+            AppError::NotFound("No active scan results available to compare.".to_string())
+        })?;
+        let older = get_snapshot_by_id(&snapshot_id)?;
+        let current = build_snapshot_from_index(index, Some("Current Scan".to_string()))?;
+        diff_snapshots(&older, &current)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Snapshot compare failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn compare_two_snapshots(
+    older_id: String,
+    newer_id: String,
+) -> Result<SnapshotDiffResult, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let older = get_snapshot_by_id(&older_id)?;
+        let newer = get_snapshot_by_id(&newer_id)?;
+        diff_snapshots(&older, &newer)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Snapshot compare failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn delete_scan_snapshot(snapshot_id: String) -> Result<bool, AppError> {
+    tauri::async_runtime::spawn_blocking(move || delete_snapshot(&snapshot_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("Snapshot delete failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn get_crash_log(limit: Option<usize>) -> Result<CrashLogSnapshot, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_read_crash_log(limit.unwrap_or(200)))
+        .await
+        .map_err(|e| AppError::Internal(format!("Crash log read failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn clear_crash_log(confirmed_by_user: bool) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_clear_crash_log(confirmed_by_user))
+        .await
+        .map_err(|e| AppError::Internal(format!("Crash log clear failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || launch_allowlisted_url(&url))
+        .await
+        .map_err(|e| AppError::Internal(format!("External URL launch failed: {}", e)))?
 }
 
 #[cfg(test)]
