@@ -15,9 +15,10 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# --- Tauri ---
+# --- Tauri & Packaging ---
 src-tauri/gen/schemas/
 src-tauri/WixTools/
+/manifests/
 *.msi
 *.exe
 *.nsis
