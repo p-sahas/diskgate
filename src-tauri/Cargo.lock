@@ -670,6 +670,7 @@ dependencies = [
  "blake3",
  "chrono",
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "glob",
  "jwalk",
  "rayon",

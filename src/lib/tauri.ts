@@ -17,6 +17,8 @@ import type {
   HygieneScanResult,
   InstalledApp,
   LeftoverCandidate,
+  LockedItemRecord,
+  LockPathRequest,
   MemoryActionReport,
   MemorySnapshot,
   PathSafetyStatus,
@@ -32,6 +34,7 @@ import type {
   SnapshotSummary,
   StandbyClearResult,
   StartupItem,
+  SubmitLockKeyResult,
   UninstallLaunchResult,
 } from "../types/diskgate";
 
@@ -325,6 +328,36 @@ export async function openExternalUrl(url: string): Promise<void> {
   return invoke<void>("open_external_url", { url });
 }
 
+export async function listLockedItems(): Promise<LockedItemRecord[]> {
+  return invoke<LockedItemRecord[]>("list_locked_items");
+}
+
+export async function lockPathWithKeys(
+  request: LockPathRequest
+): Promise<LockedItemRecord> {
+  return invoke<LockedItemRecord>("lock_path_with_keys", { request });
+}
+
+export async function importLockedContainer(
+  path: string
+): Promise<LockedItemRecord> {
+  return invoke<LockedItemRecord>("import_locked_container", { path });
+}
+
+export async function submitLockedItemKey(
+  path: string,
+  candidateKey: string
+): Promise<SubmitLockKeyResult> {
+  return invoke<SubmitLockKeyResult>("submit_locked_item_key", {
+    path,
+    candidateKey,
+  });
+}
+
+export async function pruneMissingLockedItem(lockId: string): Promise<boolean> {
+  return invoke<boolean>("prune_missing_locked_item", { lockId });
+}
+
 export async function listenDuplicateProgress(
   handler: (progress: DuplicateProgress) => void
 ): Promise<UnlistenFn> {
@@ -364,6 +397,22 @@ export async function pickFolderDialog(
     directory: true,
     multiple: false,
     title,
+  });
+  if (typeof selected === "string") {
+    return selected;
+  }
+  return null;
+}
+
+export async function pickFileDialog(
+  title = "Select File",
+  filters?: Array<{ name: string; extensions: string[] }>
+): Promise<string | null> {
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title,
+    filters,
   });
   if (typeof selected === "string") {
     return selected;

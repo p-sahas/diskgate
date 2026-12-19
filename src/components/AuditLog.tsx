@@ -22,6 +22,10 @@ const SUCCESS_STATUSES = new Set([
   "terminated",
   "cleared_standby_list",
   "launched_interactive",
+  "locked_original_recycled",
+  "locked_original_erased",
+  "unlocked",
+  "delete_authorized",
 ]);
 
 function formatStatusLabel(status: string): string {
@@ -48,6 +52,16 @@ function formatStatusLabel(status: string): string {
       return "Cleared Standby";
     case "launched_interactive":
       return "Launched Uninstaller";
+    case "locked_original_recycled":
+      return "Locked (Recycled Orig)";
+    case "locked_original_erased":
+      return "Locked (Erased Orig)";
+    case "unlocked":
+      return "Unlocked";
+    case "delete_authorized":
+      return "Delete Key Verified";
+    case "denied":
+      return "Invalid Key";
     case "blocked":
       return "Blocked";
     case "failed":
@@ -160,11 +174,26 @@ export function AuditLog({
       ) {
         return false;
       }
+      if (
+        categoryFilter === "filelock" &&
+        ![
+          "file_lock",
+          "file_unlock",
+          "file_lock_delete_key",
+          "file_lock_auth",
+        ].includes(entry.action)
+      ) {
+        return false;
+      }
 
       if (statusFilter === "succeeded" && !SUCCESS_STATUSES.has(entry.status)) {
         return false;
       }
-      if (statusFilter === "blocked" && entry.status !== "blocked") {
+      if (
+        statusFilter === "blocked" &&
+        entry.status !== "blocked" &&
+        entry.status !== "denied"
+      ) {
         return false;
       }
       if (statusFilter === "failed" && entry.status !== "failed") {
@@ -292,6 +321,7 @@ export function AuditLog({
             <option value="memory">Memory</option>
             <option value="apps">Uninstaller</option>
             <option value="startup">Startup</option>
+            <option value="filelock">File Lock</option>
           </select>
 
           <select

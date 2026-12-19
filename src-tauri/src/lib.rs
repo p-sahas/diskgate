@@ -91,6 +91,11 @@ pub fn run() {
             commands::get_crash_log,
             commands::clear_crash_log,
             commands::open_external_url,
+            commands::list_locked_items,
+            commands::lock_path_with_keys,
+            commands::import_locked_container,
+            commands::submit_locked_item_key,
+            commands::prune_missing_locked_item,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {

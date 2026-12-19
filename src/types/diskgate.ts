@@ -7,6 +7,7 @@ export type NavTab =
   | "apps"
   | "startup"
   | "memory"
+  | "filelock"
   | "queue"
   | "audit";
 
@@ -517,4 +518,43 @@ export interface UpdateCheckResult {
   updateAvailable: boolean;
   releaseUrl: string;
   publishedAt: string | null;
+}
+
+// --- Dual-Key Encrypted File Lock (.dglock) ---
+
+export type OriginalCleanupMode = "recycle_bin" | "permanent";
+
+export interface LockedItemRecord {
+  lock_id: string;
+  display_name: string;
+  locked_path: string;
+  original_path: string;
+  item_kind: "file" | "dir" | string;
+  original_size_bytes: number;
+  container_size_bytes: number;
+  entry_count: number;
+  locked_at: string;
+  hint: string | null;
+  exists_on_disk: boolean;
+}
+
+export interface LockPathRequest {
+  path: string;
+  unlock_key: string;
+  delete_key: string;
+  hint: string | null;
+  confirmed_by_user: boolean;
+  allow_git_override: boolean;
+  original_cleanup_mode: OriginalCleanupMode;
+  permanent_erase_confirmed: boolean;
+}
+
+export interface SubmitLockKeyResult {
+  outcome: "unlocked" | "delete_key_matched" | string;
+  lock_id: string;
+  display_name: string;
+  locked_path: string;
+  restored_path: string | null;
+  container_size_bytes: number;
+  item_kind: "file" | "dir" | string;
 }

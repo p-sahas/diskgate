@@ -54,6 +54,7 @@ export function Sidebar({
     {
       heading: "Safety",
       items: [
+        { id: "filelock", label: "File Lock" },
         {
           id: "queue",
           label: "Review Queue",

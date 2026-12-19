@@ -71,6 +71,8 @@ interface StorageExplorerProps {
   onClearStaged: () => void;
   onRequestDeleteItem: (item: StagedItem) => void;
   onOpenConfirmModal: () => void;
+  onRequestLockItem?: (item: StagedItem) => void;
+  onOpenLockedContainer?: (path: string) => void;
 }
 
 export function StorageExplorer({
@@ -95,6 +97,8 @@ export function StorageExplorer({
   onClearStaged,
   onRequestDeleteItem,
   onOpenConfirmModal,
+  onRequestLockItem,
+  onOpenLockedContainer,
 }: StorageExplorerProps) {
   const [subTab, setSubTab] = useState<ExplorerSubTab>("folders");
   const [selectedDrive, setSelectedDrive] = useState<string>("");
@@ -1430,6 +1434,27 @@ export function StorageExplorer({
                   disabled: menuState.isProtected,
                   onSelect: () => onToggleStage(menuState.item),
                 },
+                ...(!menuState.item.is_dir &&
+                menuState.item.path.toLowerCase().endsWith(".dglock") &&
+                onOpenLockedContainer
+                  ? [
+                      {
+                        id: "open_dglock",
+                        label: "Open in File Lock (Enter Key)…",
+                        onSelect: () =>
+                          onOpenLockedContainer(menuState.item.path),
+                      },
+                    ]
+                  : onRequestLockItem
+                  ? [
+                      {
+                        id: "lock_dual_keys",
+                        label: "Lock with Dual Keys (.dglock)…",
+                        disabled: menuState.isProtected,
+                        onSelect: () => onRequestLockItem(menuState.item),
+                      },
+                    ]
+                  : []),
                 {
                   id: "reveal",
                   label: "Open in File Explorer",

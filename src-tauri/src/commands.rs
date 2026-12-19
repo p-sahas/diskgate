@@ -33,6 +33,14 @@ use crate::safety::executor::{
     read_crash_log as run_read_crash_log, AuditLogEntry, CleanupPlan, CleanupReport,
     CleanupState, CrashLogSnapshot,
 };
+use crate::safety::file_lock::{
+    import_locked_container as run_import_locked_container,
+    list_locked_items as run_list_locked_items,
+    lock_path_with_keys as run_lock_path_with_keys,
+    prune_missing_locked_item as run_prune_missing_locked_item,
+    submit_locked_item_key as run_submit_locked_item_key, LockPathRequest, LockedItemRecord,
+    SubmitLockKeyResult,
+};
 use crate::safety::guard::{
     find_git_containing_paths, preview_path_status, PathSafetyStatus,
 };
@@ -816,6 +824,44 @@ pub async fn open_external_url(url: String) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || launch_allowlisted_url(&url))
         .await
         .map_err(|e| AppError::Internal(format!("External URL launch failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn list_locked_items() -> Result<Vec<LockedItemRecord>, AppError> {
+    tauri::async_runtime::spawn_blocking(run_list_locked_items)
+        .await
+        .map_err(|e| AppError::Internal(format!("List locked items failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn lock_path_with_keys(request: LockPathRequest) -> Result<LockedItemRecord, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_lock_path_with_keys(request))
+        .await
+        .map_err(|e| AppError::Internal(format!("File lock task failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn import_locked_container(path: String) -> Result<LockedItemRecord, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_import_locked_container(&path))
+        .await
+        .map_err(|e| AppError::Internal(format!("Import locked container failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn submit_locked_item_key(
+    path: String,
+    candidate_key: String,
+) -> Result<SubmitLockKeyResult, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_submit_locked_item_key(&path, &candidate_key))
+        .await
+        .map_err(|e| AppError::Internal(format!("Unlock or delete key check failed: {}", e)))?
+}
+
+#[tauri::command]
+pub async fn prune_missing_locked_item(lock_id: String) -> Result<bool, AppError> {
+    tauri::async_runtime::spawn_blocking(move || run_prune_missing_locked_item(&lock_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("Prune locked item failed: {}", e)))?
 }
 
 #[cfg(test)]

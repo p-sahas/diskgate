@@ -9,6 +9,10 @@ import {
 import { DriveOverview } from "./components/DriveOverview";
 import { DuplicateFinder } from "./components/DuplicateFinder";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import {
+  FileLockManager,
+  type LockTargetDraft,
+} from "./components/FileLockManager";
 import { HygieneScanner } from "./components/HygieneScanner";
 import { MemoryManager } from "./components/MemoryManager";
 import { ReviewQueue } from "./components/ReviewQueue";
@@ -61,6 +65,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   apps: "Applications",
   startup: "Startup",
   memory: "Memory",
+  filelock: "File Lock",
   queue: "Review Queue",
   audit: "Audit Log",
 };
@@ -106,6 +111,11 @@ export function App() {
     id: number;
     paths: string[];
   } | null>(null);
+  const [pendingLockTarget, setPendingLockTarget] =
+    useState<LockTargetDraft | null>(null);
+  const [pendingOpenContainerPath, setPendingOpenContainerPath] = useState<
+    string | null
+  >(null);
 
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [auditLogPath, setAuditLogPath] = useState("");
@@ -426,6 +436,58 @@ export function App() {
     [executingCleanup]
   );
 
+  const handleRequestLockItem = useCallback(
+    (item: StagedItem) => {
+      setPendingLockTarget({
+        path: item.path,
+        isDir: item.is_dir,
+        sizeBytes: item.size,
+      });
+      selectTab("filelock");
+    },
+    [selectTab]
+  );
+
+  const handleOpenLockedContainer = useCallback(
+    (path: string) => {
+      setPendingOpenContainerPath(path);
+      selectTab("filelock");
+    },
+    [selectTab]
+  );
+
+  const handleAfterFileLockFsChange = useCallback(
+    (affectedParentPath: string) => {
+      void loadDrives();
+      if (!scanSummary?.root_path) return;
+      const rootLower = scanSummary.root_path
+        .replace(/[\\/]+$/, "")
+        .toLowerCase();
+      const targetLower = affectedParentPath
+        .replace(/[\\/]+$/, "")
+        .toLowerCase();
+      if (
+        targetLower === rootLower ||
+        targetLower.startsWith(`${rootLower}\\`)
+      ) {
+        void refreshScannedFolder(affectedParentPath)
+          .then((refreshed) => {
+            setScanSummary(refreshed.summary);
+            if (
+              currentListing?.current_path &&
+              currentListing.current_path
+                .replace(/[\\/]+$/, "")
+                .toLowerCase() === targetLower
+            ) {
+              setCurrentListing(refreshed.listing);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [loadDrives, scanSummary?.root_path, currentListing?.current_path]
+  );
+
   const handleRetryFailedForceDelete = useCallback(
     (outcomes: CleanupItemOutcome[]) => {
       if (executingCleanup || outcomes.length === 0) return;
@@ -730,6 +792,8 @@ export function App() {
               onClearStaged={handleClearStaged}
               onRequestDeleteItem={handleRequestDeleteItem}
               onOpenConfirmModal={handleOpenConfirmModal}
+              onRequestLockItem={handleRequestLockItem}
+              onOpenLockedContainer={handleOpenLockedContainer}
             />
           </div>
 
@@ -806,6 +870,22 @@ export function App() {
             <MemoryManager
               isActive={activeTab === "memory"}
               onRefreshAudit={() => void loadAudit()}
+            />
+          </div>
+
+          <div className={activeTab === "filelock" ? "block" : "hidden"}>
+            <FileLockManager
+              isActive={activeTab === "filelock"}
+              pendingLockTarget={pendingLockTarget}
+              pendingOpenContainerPath={pendingOpenContainerPath}
+              deletedBatch={deletedBatch}
+              onConsumePendingLockTarget={() => setPendingLockTarget(null)}
+              onConsumePendingOpenContainer={() =>
+                setPendingOpenContainerPath(null)
+              }
+              onRequestDeleteLockedContainer={handleRequestDeleteItem}
+              onRefreshAudit={() => void loadAudit()}
+              onAfterFilesystemChange={handleAfterFileLockFsChange}
             />
           </div>
 

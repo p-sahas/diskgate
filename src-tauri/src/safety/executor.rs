@@ -204,13 +204,13 @@ pub(crate) fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> Str
 }
 
 #[cfg(windows)]
-struct StaComGuard {
+pub(crate) struct StaComGuard {
     should_uninit: bool,
 }
 
 #[cfg(windows)]
 impl StaComGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
@@ -279,7 +279,7 @@ fn clear_readonly_attributes(path: &Path) {
     }
 }
 
-fn force_remove_tree(root: &Path) -> std::io::Result<()> {
+pub(crate) fn force_remove_tree(root: &Path) -> std::io::Result<()> {
     const MAX_TREE_DEPTH: usize = 512;
     let mut stack: Vec<(PathBuf, bool, usize)> = vec![(root.to_path_buf(), false, 0)];
 
